@@ -22,8 +22,8 @@ st.markdown(
     <style>
     .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
     div[data-testid="stMetric"] {
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        background: rgba(148, 163, 184, 0.12);
+        border: 1px solid rgba(148, 163, 184, 0.25);
         border-radius: 10px;
         padding: 12px 16px;
     }
@@ -228,9 +228,9 @@ with tab_map:
 with tab_enf:
     st.subheader("Consumer Enforcement Priority Queue")
     ec1, ec2, ec3 = st.columns(3)
-    circles = ["All"] + sorted(enf_df["circle_name"].unique().tolist())
+    circles = ["All"] + sorted(enf_df["circle_name"].dropna().astype(str).unique().tolist())
     sel_circle = ec1.selectbox("Circle", circles)
-    irregs = ["All"] + sorted(enf_df["pred_irregularity"].unique().tolist())
+    irregs = ["All"] + sorted(enf_df["pred_irregularity"].dropna().astype(str).unique().tolist())
     sel_irreg = ec2.selectbox("Predicted Irregularity", irregs)
     enf_limit = ec3.slider("Max Rows", 20, 300, 50, step=10)
 
