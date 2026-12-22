@@ -194,9 +194,10 @@ def main() -> None:
             .values
         ),
     }
+    targets["atc"] = np.clip(1.0 - targets["be"] * targets["ce"], 0.0, 1.0)
     groups_tr = train_df["feeder_mask_id"]
 
-    te_cats = ["mask_prefix2_str", "mask_prefix3_str", "mask_suffix2_str"]
+    te_cats = ["mask_prefix2_str", "mask_prefix3_str", "mask_suffix2_str", "name_token1"]
     tr_te, va_te, te_maps = compute_oof_target_encoding(train_df, val_df, te_cats, targets, groups_tr)
     tr_ridge, va_ridge, char_vec, ridge_models = compute_oof_text_ridge(
         train_df["clean_feeder_name"], val_df["clean_feeder_name"], targets, groups_tr
@@ -216,6 +217,12 @@ def main() -> None:
     ce_ens, val_pred_ce = train_diverse_ensemble(X_tr, targets["ce"], groups_tr, X_val)
     val_pred_ce = np.clip(val_pred_ce, 0.05, 2.0)
 
+    atc_ens, val_pred_atc_direct = train_diverse_ensemble(X_tr, targets["atc"], groups_tr, X_val)
+    val_pred_atc_direct = np.clip(val_pred_atc_direct, 0.0, 1.0)
+
+    val_be_s = pd.Series(val_pred_be).groupby(val_df["feeder_mask_id"]).transform("mean").values
+    val_pred_be = 0.85 * val_pred_be + 0.15 * val_be_s
+
     anom_cols = [
         "log_input_kwh", "feeder_cv_input", "feeder_max_min_ratio",
         "summer_winter_ratio", "monsoon_summer_ratio",
@@ -227,7 +234,7 @@ def main() -> None:
     val_pred_billed_kwh = val_pred_be * val_df["input_energy_kwh"].values
     val_pred_billed_inr = val_pred_billed_kwh * val_pred_tariff
     val_pred_collected_inr = val_pred_billed_inr * val_pred_ce
-    val_pred_atc_pct = (1.0 - val_pred_be * val_pred_ce) * 100.0
+    val_pred_atc_pct = (0.60 * (1.0 - val_pred_be * val_pred_ce) + 0.40 * val_pred_atc_direct) * 100.0
 
     val_true_be = (val_df["billed_energy_kwh"] / val_df["input_energy_kwh"]).values
     val_true_ce = (val_df["amount_collected_inr"] / val_df["amount_billed_inr"].replace(0, np.nan)).fillna(1.0).values
@@ -280,6 +287,7 @@ def main() -> None:
             "be_ens": be_ens,
             "tariff_ens": tariff_ens,
             "ce_ens": ce_ens,
+            "atc_ens": atc_ens,
             "iso_forest": iso_forest,
             "anom_cols": anom_cols,
             "base_feat_cols": base_feat_cols,

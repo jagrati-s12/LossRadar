@@ -7,14 +7,14 @@
     "NOIRR",
     "UUE"
   ],
-  "classifier_accuracy": 0.8008536230478223,
+  "classifier_accuracy": 0.8153070132893588,
   "baseline_majority_accuracy": 0.7657386749442235,
-  "classifier_weighted_f1": 0.7808432321780922,
-  "classifier_macro_f1": 0.3632011035599408,
-  "classifier_log_loss": 0.5124984516240505,
-  "assessment_mae_inr": 18619.554108529406,
+  "classifier_weighted_f1": 0.8054196781475214,
+  "classifier_macro_f1": 0.3931285801304835,
+  "classifier_log_loss": 0.472659941829524,
+  "assessment_mae_inr": 17968.256939396397,
   "baseline_assessment_mae_inr": 20149.714822970218,
-  "assessment_spearman_corr": 0.3765845956196396,
-  "precision_at_10pct_high_value": 0.2203883495145631,
-  "precision_at_20pct_high_value": 0.3173216885007278
+  "assessment_spearman_corr": 0.4408653239186159,
+  "precision_at_10pct_high_value": 0.22815533980582525,
+  "precision_at_20pct_high_value": 0.33624454148471616
 }

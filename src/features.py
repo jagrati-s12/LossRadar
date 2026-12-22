@@ -18,6 +18,13 @@ FEEDER_KEYWORDS = [
 ]
 
 
+def _extract_name_token(name: str) -> str:
+    s = re.sub(r"\b11\s*KV\b", "", str(name).upper())
+    s = re.sub(r"[-_/]\d+$", "", s).strip()
+    toks = [t for t in re.split(r"[^A-Z]+", s) if len(t) >= 3]
+    return toks[0] if toks else "OTHER"
+
+
 def extract_feeder_features(
     df: pd.DataFrame,
     tfidf: TfidfVectorizer | None = None,
@@ -37,7 +44,6 @@ def extract_feeder_features(
     out["is_summer"] = out["month_num"].isin([4, 5, 6]).astype(int)
     out["is_monsoon"] = out["month_num"].isin([7, 8, 9]).astype(int)
     out["is_winter"] = out["month_num"].isin([11, 12, 1, 2]).astype(int)
-
     out["log_input_kwh"] = np.log1p(out["input_energy_kwh"].clip(lower=0))
 
     # Feeder-level input energy profile
@@ -50,11 +56,14 @@ def extract_feeder_features(
         feeder_median_input="median",
         feeder_q25_input=lambda s: s.quantile(0.25),
         feeder_q75_input=lambda s: s.quantile(0.75),
+        feeder_skew_input="skew",
         feeder_n_months="count",
     ).reset_index()
     f_stats["feeder_std_input"] = f_stats["feeder_std_input"].fillna(0.0)
+    f_stats["feeder_skew_input"] = f_stats["feeder_skew_input"].fillna(0.0)
     f_stats["feeder_cv_input"] = f_stats["feeder_std_input"] / (f_stats["feeder_mean_input"] + 1e-6)
     f_stats["feeder_max_min_ratio"] = f_stats["feeder_max_input"] / (f_stats["feeder_min_input"] + 1e-6)
+    f_stats["feeder_min_med_ratio"] = f_stats["feeder_min_input"] / (f_stats["feeder_median_input"] + 1e-6)
     f_stats["feeder_iqr_ratio"] = (f_stats["feeder_q75_input"] - f_stats["feeder_q25_input"]) / (f_stats["feeder_median_input"] + 1e-6)
     f_stats["feeder_log_mean_input"] = np.log1p(f_stats["feeder_mean_input"].clip(lower=0))
 
@@ -116,11 +125,13 @@ def extract_feeder_features(
     out["mask_prefix3"] = pd.to_numeric(out["mask_prefix3_str"], errors="coerce").fillna(-1)
     out["mask_suffix2"] = pd.to_numeric(out["mask_suffix2_str"], errors="coerce").fillna(-1)
 
-    # Feeder input relative to its substation (prefix3) & area (prefix2) peers
+    # Feeder input relative to its substation (prefix3) & area (prefix2) peers + rank
     p3_mean = out.groupby("mask_prefix3_str")["feeder_mean_input"].transform("mean")
     p2_mean = out.groupby("mask_prefix2_str")["feeder_mean_input"].transform("mean")
     out["input_vs_p3_mean"] = out["feeder_mean_input"] / (p3_mean + 1e-6)
     out["input_vs_p2_mean"] = out["feeder_mean_input"] / (p2_mean + 1e-6)
+    out["feeder_rank_global"] = out["feeder_mean_input"].rank(pct=True)
+    out["feeder_rank_p2"] = out.groupby("mask_prefix2_str")["feeder_mean_input"].rank(pct=True)
 
     # Feeder name domain keywords & text embeddings
     clean_name = (
@@ -131,11 +142,15 @@ def extract_feeder_features(
         .str.strip()
     )
     out["clean_feeder_name"] = clean_name
+    out["name_token1"] = clean_name.map(_extract_name_token)
     out["name_len"] = clean_name.str.len()
     out["name_word_count"] = clean_name.str.split().str.len()
     out["name_has_digit"] = clean_name.str.contains(r"\d", regex=True).astype(int)
-    for kw in FEEDER_KEYWORDS:
-        out[f"kw_{kw}"] = clean_name.str.contains(rf"\b{re.escape(kw)}\b", regex=True).astype(int)
+
+    kw_data = {
+        f"kw_{kw}": clean_name.str.contains(rf"\b{re.escape(kw)}\b", regex=True).astype(int).values
+        for kw in FEEDER_KEYWORDS
+    }
 
     if fit:
         tfidf = TfidfVectorizer(ngram_range=(1, 2), min_df=2, max_features=400, sublinear_tf=True)
@@ -148,8 +163,10 @@ def extract_feeder_features(
         svd_mat = svd.transform(tfidf_mat)
 
     svd_cols = [f"name_svd_{i}" for i in range(svd_mat.shape[1])]
-    for i, col in enumerate(svd_cols):
-        out[col] = svd_mat[:, i]
+    svd_data = {col: svd_mat[:, i] for i, col in enumerate(svd_cols)}
+
+    extra_df = pd.DataFrame({**kw_data, **svd_data}, index=out.index)
+    out = pd.concat([out, extra_df], axis=1)
 
     sig_cols = [f"sig_m{m}" for m in range(1, 13)]
     feature_cols = [
@@ -158,15 +175,16 @@ def extract_feeder_features(
         "is_summer", "is_monsoon", "is_winter",
         "feeder_mean_input", "feeder_std_input", "feeder_min_input",
         "feeder_max_input", "feeder_median_input", "feeder_q25_input", "feeder_q75_input",
-        "feeder_n_months", "feeder_cv_input", "feeder_max_min_ratio", "feeder_iqr_ratio",
+        "feeder_skew_input", "feeder_n_months", "feeder_cv_input",
+        "feeder_max_min_ratio", "feeder_min_med_ratio", "feeder_iqr_ratio",
         "feeder_log_mean_input", "feeder_peak_month", "feeder_trough_month", "months_from_peak",
         "summer_winter_ratio", "monsoon_summer_ratio",
         "input_ratio_mean", "input_ratio_median", "input_zscore",
         "input_mom_ratio", "input_lead_ratio", "input_roll3_ratio",
         "mask_len", "mask_prefix2", "mask_prefix3", "mask_suffix2",
-        "input_vs_p3_mean", "input_vs_p2_mean",
+        "input_vs_p3_mean", "input_vs_p2_mean", "feeder_rank_global", "feeder_rank_p2",
         "name_len", "name_word_count", "name_has_digit",
-    ] + sig_cols + [f"kw_{kw}" for kw in FEEDER_KEYWORDS] + svd_cols
+    ] + sig_cols + list(kw_data.keys()) + svd_cols
 
     return out, feature_cols, tfidf, svd
 
@@ -184,11 +202,19 @@ def extract_enforcement_features(
     out["insp_day"] = dt.dt.day
     out["insp_dow"] = dt.dt.dayofweek
     out["insp_doy"] = dt.dt.dayofyear
+    out["days_since_start"] = (dt - pd.Timestamp("2025-04-01")).dt.days
     out["sin_doy"] = np.sin(2 * np.pi * out["insp_doy"] / 365.25)
     out["cos_doy"] = np.cos(2 * np.pi * out["insp_doy"] / 365.25)
     out["insp_quarter"] = dt.dt.quarter
     out["insp_is_weekend"] = (out["insp_dow"] >= 5).astype(int)
     out["insp_ym"] = dt.dt.to_period("M").astype(str)
+    out["insp_date_str"] = dt.dt.strftime("%Y-%m-%d")
+
+    # Interaction keys for raid-day and monthly target encoding
+    out["sec_date"] = out["section"].astype(str) + "|" + out["insp_date_str"]
+    out["subdiv_date"] = out["sub_division"].astype(str) + "|" + out["insp_date_str"]
+    out["sec_ym"] = out["section"].astype(str) + "|" + out["insp_ym"]
+    out["div_ym"] = out["division"].astype(str) + "|" + out["insp_ym"]
 
     # Enforcement drive intensity
     out["sec_day_count"] = out.groupby(["section", "inspection_date"])["consumer_id"].transform("count")
@@ -213,7 +239,7 @@ def extract_enforcement_features(
 
     num_cols = [
         "insp_year", "insp_month", "insp_day", "insp_dow", "insp_doy",
-        "sin_doy", "cos_doy", "insp_quarter", "insp_is_weekend",
+        "days_since_start", "sin_doy", "cos_doy", "insp_quarter", "insp_is_weekend",
         "sec_day_count", "subdiv_day_count", "sec_month_count",
         "subdiv_month_count", "div_month_count", "circle_month_count",
         "sec_day_share_month", "sec_month_share_div",

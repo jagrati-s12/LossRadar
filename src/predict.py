@@ -70,13 +70,16 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
     X = pd.concat([df[bundle["base_feat_cols"]], te_df, ridge_df], axis=1)[bundle["feat_cols"]]
 
     pred_be = np.clip(predict_ensemble(bundle["be_ens"], X), 0.0, 1.0)
+    pred_be_s = pd.Series(pred_be).groupby(df["feeder_mask_id"]).transform("mean").values
+    pred_be = 0.85 * pred_be + 0.15 * pred_be_s
     pred_tariff = np.clip(predict_ensemble(bundle["tariff_ens"], X), 1.0, 20.0)
     pred_ce = np.clip(predict_ensemble(bundle["ce_ens"], X), 0.05, 2.0)
+    pred_atc_direct = np.clip(predict_ensemble(bundle["atc_ens"], X), 0.0, 1.0)
 
     pred_billed_kwh = pred_be * df["input_energy_kwh"].values
     pred_billed_inr = pred_billed_kwh * pred_tariff
     pred_collected_inr = pred_billed_inr * pred_ce
-    pred_atc_pct = (1.0 - pred_be * pred_ce) * 100.0
+    pred_atc_pct = (0.60 * (1.0 - pred_be * pred_ce) + 0.40 * pred_atc_direct) * 100.0
     pred_unbilled_kwh = df["input_energy_kwh"].values - pred_billed_kwh
     pred_recoverable_inr = (
         pred_unbilled_kwh * pred_tariff
@@ -122,10 +125,10 @@ def run_enforcement_inference(split: str, bundle: dict) -> pd.DataFrame:
     raw = pd.read_parquet(f"data/statement_3/{split}/enforcement_inspections.parquet")
     df, _, _, _ = extract_enforcement_features(raw, freq_maps=bundle["freq_maps"], fit=False)
 
+    te_cols_sorted = sorted(bundle.get("te_cols", bundle["cat_cols"]), key=len, reverse=True)
     te_df = pd.DataFrame(index=df.index)
     for feat_name, info in bundle["te_maps"].items():
-        # Match longest cat_col prefix
-        col = next(c for c in bundle["cat_cols"] if feat_name.startswith(f"te_{c}_"))
+        col = next(c for c in te_cols_sorted if feat_name.startswith(f"te_{c}_"))
         te_df[feat_name] = df[col].astype(str).map(info["mapping"]).fillna(info["global_mean"]).values
 
     X = pd.concat([df[bundle["base_feat_cols"]], te_df], axis=1)[bundle["feat_cols"]]
@@ -251,9 +254,10 @@ def predict_enforcement_single(
     }])
     df, _, _, _ = extract_enforcement_features(raw, freq_maps=bundle["freq_maps"], fit=False)
 
+    te_cols_sorted = sorted(bundle.get("te_cols", bundle["cat_cols"]), key=len, reverse=True)
     te_df = pd.DataFrame(index=df.index)
     for feat_name, info in bundle["te_maps"].items():
-        col = next(c for c in bundle["cat_cols"] if feat_name.startswith(f"te_{c}_"))
+        col = next(c for c in te_cols_sorted if feat_name.startswith(f"te_{c}_"))
         te_df[feat_name] = df[col].astype(str).map(info["mapping"]).fillna(info["global_mean"]).values
 
     X = pd.concat([df[bundle["base_feat_cols"]], te_df], axis=1)[bundle["feat_cols"]]

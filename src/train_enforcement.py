@@ -91,8 +91,9 @@ def main() -> None:
     y_amt_val_raw = val_df["final_net_bill_amoun"].clip(lower=0).values
     y_amt_val_log = np.log1p(y_amt_val_raw)
 
+    te_cols = cat_cols + ["sec_date", "subdiv_date", "sec_ym", "div_ym"]
     tr_te, va_te, te_maps = compute_enforcement_oof_te(
-        train_df, val_df, y_cls_tr, y_amt_tr, le, cat_cols
+        train_df, val_df, y_cls_tr, y_amt_tr, le, te_cols, smoothing=15.0
     )
 
     X_tr = pd.concat([train_df[base_feat_cols], tr_te], axis=1)
@@ -205,6 +206,7 @@ def main() -> None:
             "base_feat_cols": base_feat_cols,
             "feat_cols": feat_cols,
             "cat_cols": cat_cols,
+            "te_cols": te_cols,
             "freq_maps": freq_maps,
             "te_maps": te_maps,
         },
