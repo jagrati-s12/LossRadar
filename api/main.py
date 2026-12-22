@@ -1,6 +1,9 @@
 """
 LossRadar — FastAPI Backend
-Run with: uvicorn api.main:app --reload --port 8000
+Required env var for protected routes: LOSSRADAR_API_KEY
+Run with:
+  $env:LOSSRADAR_API_KEY="your-secret-key"
+  uvicorn api.main:app --reload --port 8000
 """
 
 from contextlib import asynccontextmanager
@@ -8,6 +11,7 @@ from datetime import date
 import os
 from pathlib import Path
 import sys
+import numpy as np
 import pandas as pd
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,10 +22,15 @@ from src.predict import load_artifacts, predict_feeder_single, predict_enforceme
 
 
 def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
-    """Optional API key check when LOSSRADAR_API_KEY env var is configured (API-20)."""
+    """Require X-API-Key on protected endpoints (API-20). Fails closed if LOSSRADAR_API_KEY is unset."""
     expected = os.environ.get("LOSSRADAR_API_KEY")
-    if expected and x_api_key != expected:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="Server missing LOSSRADAR_API_KEY environment variable. Set it before calling protected routes.",
+        )
+    if x_api_key != expected:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header.")
 
 
 @asynccontextmanager
@@ -32,8 +41,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="LossRadar API",
-    description="Feeder AT&C Loss & Theft-Risk Intelligence — Odisha Energy Innovation Hackathon 2027 (Problem 03)",
-    version="1.1.0",
+    description="Feeder AT&C Loss & Irregularity-Risk Intelligence — Odisha Energy Innovation Hackathon 2027 (Problem 03)",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -47,10 +56,11 @@ app.add_middleware(
 
 
 class FeederPredictRequest(BaseModel):
-    month: date = Field(..., ge=date(2020, 1, 1), le=date(2030, 12, 31), example="2026-05-01")
+    month: date = Field(..., ge=date(2020, 1, 1), le=date(2030, 12, 31), example="2026-08-01")
     feeder_mask_id: str = Field(..., min_length=2, max_length=32, example="**133201")
     feeder_name: str = Field(..., min_length=2, max_length=120, example="11 KV INDUSTRIAL FEEDER")
     input_energy_kwh: float = Field(..., gt=0, le=50_000_000, example=2550560.0)
+    last_month_loss_pct: float | None = Field(default=None, ge=0, le=100, example=None)
 
 
 class FeederPredictResponse(BaseModel):
@@ -58,6 +68,7 @@ class FeederPredictResponse(BaseModel):
     feeder_mask_id: str
     feeder_name: str
     is_known_feeder: bool
+    prediction_source: str
     warning: str | None
     input_energy_kwh: float
     pred_billed_energy_kwh: float
@@ -67,6 +78,7 @@ class FeederPredictResponse(BaseModel):
     pred_avg_tariff_inr: float
     pred_unbilled_kwh: float
     revenue_at_risk_inr: float
+    estimated_pilot_recovery_inr: float
     anomaly_flag: bool
     anomaly_score: float
     top_shap_reasons: list[str]
@@ -75,11 +87,11 @@ class FeederPredictResponse(BaseModel):
 
 class EnforcementPredictRequest(BaseModel):
     consumer_id: str = Field(..., min_length=2, max_length=64, example="CONS_TEST_001")
-    inspection_date: date = Field(..., ge=date(2020, 1, 1), le=date(2030, 12, 31), example="2026-06-15")
+    inspection_date: date = Field(..., ge=date(2020, 1, 1), le=date(2030, 12, 31), example="2026-11-01")
     circle_name: str = Field(..., min_length=2, example="TPCODL-ELEC. CIRCLE I,BBSR")
-    division: str = Field(..., min_length=2, example="BCDD-I,BBSR")
-    sub_division: str = Field(..., min_length=2, example="CHANDRASEKHARPUR")
-    section: str = Field(..., min_length=2, example="CS PUR-I")
+    division: str = Field(..., min_length=2, example="BCDD-1 ,BHUBANESWAR")
+    sub_division: str = Field(..., min_length=2, example="BCDD-1, SDO 1")
+    section: str = Field(..., min_length=2, example="BRIT COLONY")
 
 
 class PredictionLabel(BaseModel):
@@ -101,7 +113,7 @@ class EnforcementPredictResponse(BaseModel):
 
 @app.get("/", tags=["health"])
 def root():
-    return {"status": "ok", "service": "LossRadar"}
+    return {"status": "ok", "service": "LossRadar", "version": "2.0.0"}
 
 
 @app.get("/health", tags=["health"])
@@ -117,6 +129,7 @@ def predict_feeder(req: FeederPredictRequest):
             feeder_mask_id=req.feeder_mask_id,
             feeder_name=req.feeder_name,
             input_energy_kwh=req.input_energy_kwh,
+            last_month_loss_pct=req.last_month_loss_pct,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -140,31 +153,56 @@ def predict_enforcement(req: EnforcementPredictRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _df_to_json_records(df: pd.DataFrame, limit: int) -> list[dict]:
+    """Convert DataFrame slice to JSON-safe records (NaN/inf -> None)."""
+    sub = df.head(limit).copy()
+    sub = sub.replace([np.inf, -np.inf], np.nan)
+    return sub.astype(object).where(pd.notna(sub), None).to_dict(orient="records")
+
+
+@app.get("/forecast", tags=["forecast"], dependencies=[Depends(verify_api_key)])
+def get_forecast(
+    limit: int = Query(50, ge=1, le=1500),
+    anomalies_only: bool = Query(False),
+):
+    """Return the coming-month (2026-08-01) feeder forecast ranked by revenue at risk."""
+    df = pd.read_csv("outputs/next_month_forecast.csv")
+    if anomalies_only:
+        df = df[df["anomaly_flag"] == 1]
+    return _df_to_json_records(df, limit)
+
+
 @app.get("/risk-board", tags=["risk-board"], dependencies=[Depends(verify_api_key)])
 def get_risk_board(
-    split: str = Query("test", pattern="^(val|test)$"),
+    source: str = Query("forecast", pattern="^(forecast|val|test)$"),
     month: str | None = Query(None),
     limit: int = Query(25, ge=1, le=500),
     anomalies_only: bool = Query(False),
 ):
-    df = pd.read_csv(f"outputs/feeder_risk_board_{split}.csv")
-    if month:
-        df = df[df["month"].astype(str) == month]
+    if source == "forecast":
+        df = pd.read_csv("outputs/next_month_forecast.csv")
+    else:
+        df = pd.read_csv(f"outputs/feeder_risk_board_{source}.csv")
+        if month:
+            df = df[df["month"].astype(str) == month]
     if anomalies_only:
         df = df[df["anomaly_flag"] == 1]
-    return df.head(limit).to_dict(orient="records")
+    return _df_to_json_records(df, limit)
 
 
 @app.get("/enforcement-list", tags=["risk-board"], dependencies=[Depends(verify_api_key)])
 def get_enforcement_list(
-    split: str = Query("test", pattern="^(val|test)$"),
+    source: str = Query("forecast", pattern="^(forecast|val|test)$"),
     circle_name: str | None = Query(None),
     limit: int = Query(25, ge=1, le=500),
 ):
-    df = pd.read_csv(f"outputs/enforcement_priority_{split}.csv")
+    if source == "forecast":
+        df = pd.read_csv("outputs/section_forecast.csv")
+    else:
+        df = pd.read_csv(f"outputs/enforcement_priority_{source}.csv")
     if circle_name:
         df = df[df["circle_name"].astype(str).str.upper() == circle_name.strip().upper()]
-    return df.head(limit).to_dict(orient="records")
+    return _df_to_json_records(df, limit)
 
 
 @app.get("/metrics", tags=["reference"])
@@ -180,10 +218,11 @@ def get_metrics():
 def get_options():
     artifacts = load_artifacts()
     vh = artifacts["enforcement"].get("valid_hierarchy", {})
+    clean = lambda items: [x for x in items if str(x).strip().upper() not in {"", "UNKNOWN", "NAN", "NONE"}]
     return {
-        "circle_name": vh.get("circles", []),
-        "division": vh.get("divisions", []),
-        "sub_division": vh.get("sub_divisions", []),
-        "section": vh.get("sections", []),
+        "circle_name": clean(vh.get("circles", [])),
+        "division": clean(vh.get("divisions", [])),
+        "sub_division": clean(vh.get("sub_divisions", [])),
+        "section": clean(vh.get("sections", [])),
         "irregularity_classes": artifacts["enforcement"]["le"].classes_.tolist(),
     }

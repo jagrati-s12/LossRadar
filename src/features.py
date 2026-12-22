@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import numpy as np
 import pandas as pd
@@ -16,6 +17,15 @@ FEEDER_KEYWORDS = [
     "BOREWELL", "WATER", "PUMP", "PORT", "STEEL", "CEMENT", "TEMPLE",
     "CHOWK", "NAGAR", "VIHAR", "PADA", "PUR", "GARH",
 ]
+
+FEEDER_SECTION_MAP_PATH = "data/statement_3/reference/feeder_section_map.csv"
+
+
+def load_feeder_section_map() -> pd.DataFrame | None:
+    """Optional DISCOM-provided feeder-to-section lookup table (UI-23)."""
+    if os.path.exists(FEEDER_SECTION_MAP_PATH):
+        return pd.read_csv(FEEDER_SECTION_MAP_PATH)
+    return None
 
 
 def _reindex_feeder_calendar(df: pd.DataFrame) -> pd.DataFrame:
@@ -42,6 +52,7 @@ def extract_feeder_features(
     """Build strictly causal (past-only) features for `feeder_energy_monthly`.
 
     Fixes MOD-07 (no future months/lead) and DAT-05 (calendar-contiguous lags).
+    Preserves `real_mom_pct` and `causal_n_months` for accurate plain-English reasons (MOD-17, MOD-21).
     """
     raw = df.copy()
     raw["month_dt"] = pd.to_datetime(raw["month"])
@@ -77,6 +88,14 @@ def extract_feeder_features(
     cal["lag2_input_kwh"] = grp.shift(2)
     cal["lag3_input_kwh"] = grp.shift(3)
     cal["has_lag1"] = cal["lag1_input_kwh"].notna().astype(int)
+    cal["has_lag2"] = cal["lag2_input_kwh"].notna().astype(int)
+
+    # Exact % change from last calendar month (MOD-21)
+    cal["real_mom_pct"] = np.where(
+        cal["has_lag1"] == 1,
+        (cal["input_energy_kwh"] / (cal["lag1_input_kwh"] + 1e-6) - 1.0) * 100.0,
+        np.nan,
+    )
 
     cal["input_mom_ratio"] = (cal["input_energy_kwh"] / (cal["lag1_input_kwh"] + 1e-6)).fillna(1.0)
     cal["input_lag2_ratio"] = (cal["input_energy_kwh"] / (cal["lag2_input_kwh"] + 1e-6)).fillna(1.0)
@@ -90,7 +109,7 @@ def extract_feeder_features(
     # Filter back to observed rows only
     out = cal[cal["is_observed_month"] == 1].reset_index(drop=True)
 
-    # Structural features from feeder_mask_id (prefix2 = area, prefix3 = substation)
+    # Structural features from feeder_mask_id (prefix2 = masked area group, prefix3 = substation group)
     mask_digits = out["feeder_mask_id"].astype(str).str.replace("*", "", regex=False)
     out["mask_len"] = mask_digits.str.len()
     out["mask_prefix2_str"] = mask_digits.str[:2]
@@ -153,10 +172,7 @@ def extract_enforcement_features(
     freq_maps: dict[str, dict] | None = None,
     fit: bool = False,
 ) -> tuple[pd.DataFrame, list[str], list[str], dict[str, dict]]:
-    """Build leak-free features for `enforcement_inspections`.
-
-    Fixes DAT-06 (no file-size-dependent inspection counts) and API-12 (normalized text).
-    """
+    """Build leak-free features for `enforcement_inspections` (no file-size counts, normalized text)."""
     out = df.copy()
     for col in ["circle_name", "division", "sub_division", "section"]:
         out[col] = out[col].fillna("UNKNOWN").astype(str).str.strip().str.upper()
@@ -167,12 +183,10 @@ def extract_enforcement_features(
     out["insp_day"] = dt.dt.day
     out["insp_dow"] = dt.dt.dayofweek
     out["insp_doy"] = dt.dt.dayofyear
-    out["days_since_start"] = (dt - pd.Timestamp("2025-04-01")).dt.days
     out["sin_doy"] = np.sin(2 * np.pi * out["insp_doy"] / 365.25)
     out["cos_doy"] = np.cos(2 * np.pi * out["insp_doy"] / 365.25)
     out["insp_quarter"] = dt.dt.quarter
     out["insp_is_weekend"] = (out["insp_dow"] >= 5).astype(int)
-    out["insp_ym"] = dt.dt.to_period("M").astype(str)
 
     cat_cols = ["circle_name", "division", "sub_division", "section"]
     if fit:
@@ -186,7 +200,7 @@ def extract_enforcement_features(
 
     num_cols = [
         "insp_year", "insp_month", "insp_day", "insp_dow", "insp_doy",
-        "days_since_start", "sin_doy", "cos_doy", "insp_quarter", "insp_is_weekend",
+        "sin_doy", "cos_doy", "insp_quarter", "insp_is_weekend",
         "circle_name_share", "division_share", "sub_division_share", "section_share",
     ]
     feature_cols = cat_cols + num_cols

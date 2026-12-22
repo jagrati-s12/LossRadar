@@ -1,9 +1,9 @@
-# LossRadar — Feeder AT&C Loss & Theft-Risk Intelligence
+# LossRadar — AT&C Loss & Irregularity-Risk Intelligence
 
 **Odisha Energy Innovation Hackathon 2027 · Problem Statement 03 (TPCODL)**  
 Team **Powerranger**
 
-LossRadar estimates AT&C loss for every 11 kV feeder, flags anomalous consumption patterns, explains risk drivers with SHAP, and ranks enforcement targets by recoverable revenue (INR).
+LossRadar estimates AT&C loss for every 11 kV feeder, forecasts next-month (`2026-08-01`) loss for all 1,300 feeders using past loss where available, flags peer-adjusted billing-efficiency drops, explains risk drivers in plain English via SHAP, and ranks coming-month TPCODL sections (`2026-11-01`) by likely irregularity type and expected assessment value (INR).
 
 ---
 
@@ -14,32 +14,35 @@ flowchart TD
     subgraph Data["Data Layer (data/statement_3/)"]
         F_DATA["feeder_energy_monthly.parquet\n(1,300 feeders · 12 months)"]
         E_DATA["enforcement_inspections.parquet\n(68,145 inspections)"]
+        FB_DATA["Two-Step Field Feedback\nvisit_approvals.csv -> inspection_feedback_log.csv"]
     end
 
-    subgraph Features["Feature Engineering (src/features.py)"]
-        F_FEAT["Feeder Features\n• 12-month load signature\n• Substation/area OOF target encoding\n• Feeder-name TF-IDF + SVD + Char Ridge"]
-        E_FEAT["Enforcement Features\n• Circle/Div/Sub-div/Section OOF TE\n• Enforcement drive surge intensity\n• Cyclic calendar features"]
+    subgraph Features["Causal Feature Engineering (src/features.py)"]
+        F_FEAT["Feeder Features\n• Contiguous calendar lags (t-1, t-2)\n• Strictly causal expanding/rolling stats\n• Substation/area OOF target encoding\n• TF-IDF + SVD + Char Ridge NLP"]
+        E_FEAT["Enforcement Features\n• Normalized location shares (no file-size counts)\n• Location-only OOF target encoding\n• Cyclic calendar features"]
     end
 
-    subgraph Models["ML Training & Ensembles"]
-        F_TRAIN["src/train_feeder.py\n5-Fold GroupKFold Ensemble\n(LGBM-L2 + LGBM-L1 + HistGB + ExtraTrees)\n+ Isolation Forest Anomaly Detector"]
-        E_TRAIN["src/train_enforcement.py\nLightGBM + HistGB Classifier (5 classes)\n+ Log-Assessment Regressor"]
+    subgraph Models["Training & Calibration"]
+        F_TRAIN["src/train_feeder.py\n• Unseen-Feeder Ensemble (LGBM-L2/L1 + HistGB + ExtraTrees)\n• Next-Month Residual LGBM Forecaster (past loss)\n• Peer-Adjusted Billing-Efficiency Drop Anomaly Rule"]
+        E_TRAIN["src/train_enforcement.py\n• Balanced LGBM + HistGB Classifier (5 classes)\n• Hierarchical Median+Mean Bill Model (50/50)\n• Excludes unfinished Sept/Oct 2026 zero bills"]
         SAVED["models/\n• feeder_models.joblib\n• enforcement_models.joblib"]
     end
 
-    subgraph Inference["Inference & Explainability (src/predict.py)"]
-        PRED["Batch & Single-Record Scoring\n+ SHAP TreeExplainer Top-3 Reasons"]
-        OUT["outputs/\n• feeder_risk_board_val/test.csv\n• enforcement_priority_val/test.csv\n• feeder_metrics.json & enforcement_metrics.json"]
+    subgraph Inference["Forecasts & Plain-English SHAP (src/predict.py)"]
+        PRED["Averaged Loss-SHAP (raises loss first)\nExact MoM % · Skips missing baselines"]
+        OUT["outputs/\n• next_month_forecast.csv (2026-08-01, all 1,300 feeders)\n• area_month_forecast.csv\n• section_forecast.csv (2026-11-01)\n• feeder_risk_board_val/test.csv\n• enforcement_priority_val/test.csv"]
     end
 
-    subgraph Serving["Serving & UI"]
-        API["FastAPI Backend (api/main.py)\n/predict/feeder · /predict/enforcement\n/risk-board · /metrics · /options"]
-        UI["Streamlit Risk Board (app.py)\nRanked List · ₹ Recoverable · SHAP"]
+    subgraph Serving["Serving & Officer UI"]
+        API["FastAPI Backend (api/main.py)\nX-API-Key required (LOSSRADAR_API_KEY)\n/forecast · /risk-board · /enforcement-list\n/predict/feeder · /predict/enforcement · /options"]
+        UI["Streamlit Risk Board (app.py)\nForecast Visit List · Area×Month Map\nSection Risk · 2-Step Approval & Logger"]
         TEST["End-to-End Tests (test_pipeline.py)"]
     end
 
     F_DATA --> F_FEAT --> F_TRAIN --> SAVED
     E_DATA --> E_FEAT --> E_TRAIN --> SAVED
+    FB_DATA -. "labeled feedback rows" .-> F_TRAIN
+    FB_DATA -. "labeled feedback rows" .-> E_TRAIN
     SAVED --> PRED --> OUT
     SAVED --> API
     OUT --> API
@@ -57,16 +60,33 @@ flowchart TD
    ```powershell
    pip install -r requirements.txt
    ```
-3. Train the models (or place pre-trained `.joblib` artifacts shared with the jury into `models/`):
+3. Train the models (or place pre-trained `.joblib` files shared privately with the jury into `models/`):
    ```powershell
    python -m src.train_feeder
    python -m src.train_enforcement
    ```
-4. Generate risk boards, run tests, and launch the API / Dashboard:
+4. Generate forecasts and historical risk boards:
    ```powershell
    python -m src.predict
+   ```
+5. Run end-to-end pipeline, forecast, reason-accuracy, and API tests:
+   ```powershell
    python test_pipeline.py
+   ```
+6. Start the FastAPI backend (**`LOSSRADAR_API_KEY` is required** for protected routes):
+   ```powershell
+   $env:LOSSRADAR_API_KEY = "change-me-local-key"
    uvicorn api.main:app --reload --port 8000
+   ```
+   Pass `-H "X-API-Key: change-me-local-key"` on `/forecast`, `/risk-board`, `/enforcement-list`, `/predict/feeder`, and `/predict/enforcement`. (`/`, `/health`, `/metrics`, `/options`, and `/docs` remain public.)
+7. Launch the Streamlit Risk Board:
+   ```powershell
    streamlit run app.py
    ```
-"# LossRadar" 
+
+---
+
+## Honest Scope & DISCOM Data Requests
+- **No non-theft labels in Statement 3 (`DAT-07`)**: Only 3 of 10,309 validation inspections are `NOIRR`, so the enforcement model predicts *likely irregularity type and expected assessment value by section* rather than individual theft vs. non-theft. Clean non-theft inspection records have been requested from the organisers.
+- **No feeder-to-section master table (`UI-23`)**: Map areas display masked feeder ID prefixes (`Masked Group XX`). Supplying `data/statement_3/reference/feeder_section_map.csv` enables named circle/section mapping automatically.
+- **Pilot recovery formula (`MOD-25`)**: `estimated_pilot_recovery_inr = 0.002 × input_energy_kwh × tariff` (matching the Stage 1 pitch: 0.2% of energy supplied).
