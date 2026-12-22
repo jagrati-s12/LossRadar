@@ -7,14 +7,25 @@
     "NOIRR",
     "UUE"
   ],
-  "classifier_accuracy": 0.8153070132893588,
+  "classifier_accuracy": 0.7929964109030944,
   "baseline_majority_accuracy": 0.7657386749442235,
-  "classifier_weighted_f1": 0.8054196781475214,
-  "classifier_macro_f1": 0.3931285801304835,
-  "classifier_log_loss": 0.472659941829524,
-  "assessment_mae_inr": 17968.256939396397,
-  "baseline_assessment_mae_inr": 20149.714822970218,
-  "assessment_spearman_corr": 0.4408653239186159,
-  "precision_at_10pct_high_value": 0.22815533980582525,
-  "precision_at_20pct_high_value": 0.33624454148471616
+  "classifier_weighted_f1": 0.7940272653340955,
+  "classifier_macro_f1": 0.43219366420151184,
+  "classifier_log_loss": 0.5229313229660698,
+  "per_class_recall": {
+    "DAE": 0.5678884873515746,
+    "DT": 0.8653407651380796,
+    "FSMTR": 0.14285714285714285,
+    "NOIRR": 0.0,
+    "UUE": 0.5192307692307693
+  },
+  "duan_smear_factor": 1.5788822336170925,
+  "val_total_actual_inr": 285829754.13,
+  "val_total_pred_inr": 301692073.451844,
+  "assessment_mae_inr": 19182.644724448113,
+  "baseline_assessment_mae_inr": 20060.922612711678,
+  "forward_jun_aug_mae_inr": 19242.757641030526,
+  "assessment_spearman_corr": 0.24914257066695328,
+  "precision_at_10pct_high_value": 0.2029126213592233,
+  "precision_at_20pct_high_value": 0.30761766132945173
 }

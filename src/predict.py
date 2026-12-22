@@ -1,4 +1,4 @@
-"""Generate LossRadar ranked feeder risk board (with SHAP reasons) and enforcement priority lists."""
+"""LossRadar inference, plain-English SHAP explanations, and risk board generation."""
 
 from __future__ import annotations
 
@@ -30,15 +30,57 @@ def load_artifacts() -> dict:
     }
 
 
-def top_shap_reasons(shap_vals: np.ndarray, feat_names: list[str], top_n: int = 3) -> list[str]:
+def _explain_feature_plain_english(feat: str, val: float, direction: str) -> str:
+    """Translate internal feature name into a plain-English reason an officer can verify (MOD-16)."""
+    if feat.startswith("te_mask_prefix"):
+        return f"Substation/area historical loss pattern ({direction})"
+    if feat.startswith("te_mask_suffix"):
+        return f"Feeder index group historical pattern ({direction})"
+    if feat.startswith("ridge_name_") or feat.startswith("name_svd_") or feat.startswith("kw_") or feat.startswith("name_"):
+        return f"Feeder name & consumer-mix profile ({direction})"
+    if feat in {"input_mom_ratio", "input_lag2_ratio", "input_roll3_ratio"}:
+        pct = (val - 1.0) * 100.0
+        verb = f"rose {pct:+.0f}%" if pct >= 0 else f"fell {pct:.0f}%"
+        return f"Supply {verb} vs. prior months ({direction})"
+    if feat in {"input_ratio_causal_mean", "input_zscore_causal"}:
+        return f"Monthly supply deviated from feeder baseline ({direction})"
+    if feat in {"causal_cv_input", "causal_max_min_ratio", "causal_std_input"}:
+        return f"High month-to-month supply volatility ({direction})"
+    if feat in {"input_energy_kwh", "log_input_kwh", "causal_mean_input", "causal_median_input", "causal_log_mean_input", "causal_min_input", "causal_max_input"}:
+        return f"Feeder load scale ({val:,.0f} kWh) ({direction})"
+    if feat in {"month_num", "quarter", "sin_month", "cos_month", "is_summer", "is_monsoon", "is_winter"}:
+        return f"Seasonal demand & billing cycle ({direction})"
+    return f"Historical feeder profile ({direction})"
+
+
+def plain_english_shap_reasons(
+    shap_vals: np.ndarray,
+    X: pd.DataFrame,
+    feat_names: list[str],
+    top_n: int = 3,
+) -> list[str]:
+    """Format top-N unique plain-English reasons, skipping missing lag features (MOD-17, MOD-18)."""
     reasons = []
-    for row in shap_vals:
-        idx = np.argsort(np.abs(row))[::-1][:top_n]
-        parts = []
-        for i in idx:
+    has_lag1 = X["has_lag1"].values if "has_lag1" in X.columns else np.ones(len(X))
+    for r_idx, row in enumerate(shap_vals):
+        order = np.argsort(np.abs(row))[::-1]
+        picked: list[str] = []
+        seen_msgs: set[str] = set()
+        for i in order:
+            fname = feat_names[i]
+            # MOD-17: Never cite lag1/lag2 if prior month was missing
+            if fname in {"input_mom_ratio", "input_lag2_ratio", "has_lag1"} and has_lag1[r_idx] == 0:
+                continue
             direction = "increases loss" if row[i] < 0 else "reduces loss"
-            parts.append(f"{feat_names[i]} ({direction})")
-        reasons.append("; ".join(parts))
+            msg = _explain_feature_plain_english(fname, float(X.iloc[r_idx, i]), direction)
+            base_msg = msg.rsplit(" (", 1)[0]
+            if base_msg in seen_msgs:
+                continue
+            seen_msgs.add(base_msg)
+            picked.append(msg)
+            if len(picked) >= top_n:
+                break
+        reasons.append("; ".join(picked))
     return reasons
 
 
@@ -50,15 +92,9 @@ def predict_ensemble(ens: dict, X: pd.DataFrame) -> np.ndarray:
     return 0.35 * p_l2 + 0.30 * p_l1 + 0.20 * p_hgb + 0.15 * p_et
 
 
-def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
-    raw = pd.read_parquet(f"data/statement_3/{split}/feeder_energy_monthly.parquet")
-    df, _, _, _ = extract_feeder_features(
-        raw, tfidf=bundle["tfidf"], svd=bundle["svd"], fit=False
-    )
-
+def _build_feeder_X(df: pd.DataFrame, bundle: dict) -> pd.DataFrame:
     te_df = pd.DataFrame(index=df.index)
     for feat_name, info in bundle["te_maps"].items():
-        # feat_name format: te_<col>_<target>
         col = feat_name.split("_", 1)[1].rsplit("_", 1)[0]
         te_df[feat_name] = df[col].astype(str).map(info["mapping"]).fillna(info["global_mean"]).values
 
@@ -67,11 +103,23 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
     for t_name, r_model in bundle["ridge_models"].items():
         ridge_df[f"ridge_name_{t_name}"] = r_model.predict(X_txt)
 
-    X = pd.concat([df[bundle["base_feat_cols"]], te_df, ridge_df], axis=1)[bundle["feat_cols"]]
+    return pd.concat([df[bundle["base_feat_cols"]], te_df, ridge_df], axis=1)[bundle["feat_cols"]]
+
+
+def _averaged_shap(bundle: dict, X: pd.DataFrame) -> np.ndarray:
+    """Average SHAP values across billing + collection LightGBM models (MOD-18)."""
+    s_be_0 = shap.TreeExplainer(bundle["be_ens"]["lgb_l2"][0]).shap_values(X)
+    s_be_1 = shap.TreeExplainer(bundle["be_ens"]["lgb_l2"][1]).shap_values(X)
+    s_ce_0 = shap.TreeExplainer(bundle["ce_ens"]["lgb_l2"][0]).shap_values(X)
+    return 0.40 * s_be_0 + 0.40 * s_be_1 + 0.20 * s_ce_0
+
+
+def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
+    raw = pd.read_parquet(f"data/statement_3/{split}/feeder_energy_monthly.parquet")
+    df, _, _, _ = extract_feeder_features(raw, tfidf=bundle["tfidf"], svd=bundle["svd"], fit=False)
+    X = _build_feeder_X(df, bundle)
 
     pred_be = np.clip(predict_ensemble(bundle["be_ens"], X), 0.0, 1.0)
-    pred_be_s = pd.Series(pred_be).groupby(df["feeder_mask_id"]).transform("mean").values
-    pred_be = 0.85 * pred_be + 0.15 * pred_be_s
     pred_tariff = np.clip(predict_ensemble(bundle["tariff_ens"], X), 1.0, 20.0)
     pred_ce = np.clip(predict_ensemble(bundle["ce_ens"], X), 0.05, 2.0)
     pred_atc_direct = np.clip(predict_ensemble(bundle["atc_ens"], X), 0.0, 1.0)
@@ -81,7 +129,7 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
     pred_collected_inr = pred_billed_inr * pred_ce
     pred_atc_pct = (0.60 * (1.0 - pred_be * pred_ce) + 0.40 * pred_atc_direct) * 100.0
     pred_unbilled_kwh = df["input_energy_kwh"].values - pred_billed_kwh
-    pred_recoverable_inr = (
+    revenue_at_risk_inr = (
         pred_unbilled_kwh * pred_tariff
         + np.maximum(0.0, pred_billed_inr - pred_collected_inr)
     )
@@ -90,12 +138,11 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
     anom_flag = (bundle["iso_forest"].predict(anom_X) == -1).astype(int)
     anom_score = -bundle["iso_forest"].decision_function(anom_X)
 
-    explainer = shap.TreeExplainer(bundle["be_ens"]["lgb_l2"][0])
-    shap_vals = explainer.shap_values(X)
-    reasons = top_shap_reasons(shap_vals, bundle["feat_cols"], top_n=3)
+    shap_vals = _averaged_shap(bundle, X)
+    reasons = plain_english_shap_reasons(shap_vals, X, bundle["feat_cols"], top_n=3)
 
     out = pd.DataFrame({
-        "month": df["month"],
+        "month": df["month_dt"].dt.strftime("%Y-%m-%d"),
         "feeder_mask_id": df["feeder_mask_id"],
         "feeder_name": df["feeder_name"],
         "input_energy_kwh": df["input_energy_kwh"].round(1),
@@ -105,7 +152,8 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
         "pred_atc_loss_pct": np.round(pred_atc_pct, 2),
         "pred_avg_tariff_inr": np.round(pred_tariff, 2),
         "pred_unbilled_kwh": np.round(pred_unbilled_kwh, 1),
-        "pred_recoverable_inr": np.round(pred_recoverable_inr, 0),
+        "revenue_at_risk_inr": np.round(revenue_at_risk_inr, 0),
+        "estimated_pilot_recovery_inr": np.round(revenue_at_risk_inr * 0.002, 0),
         "anomaly_flag": anom_flag,
         "anomaly_score": np.round(anom_score, 4),
         "top_shap_reasons": reasons,
@@ -116,7 +164,7 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
         true_ce = df["amount_collected_inr"] / df["amount_billed_inr"].replace(0, np.nan)
         out["actual_atc_loss_pct"] = np.round((1.0 - true_be * true_ce.fillna(1.0)) * 100, 2)
 
-    out = out.sort_values("pred_recoverable_inr", ascending=False).reset_index(drop=True)
+    out = out.sort_values("revenue_at_risk_inr", ascending=False).reset_index(drop=True)
     out.insert(0, "priority_rank", np.arange(1, len(out) + 1))
     return out
 
@@ -137,8 +185,9 @@ def run_enforcement_inference(split: str, bundle: dict) -> pd.DataFrame:
     proba = 0.65 * bundle["clf_lgb"].predict_proba(X) + 0.35 * bundle["clf_hgb"].predict_proba(X_num)
     pred_idx = np.argmax(proba, axis=1)
     pred_class = bundle["le"].inverse_transform(pred_idx)
+    duan_smear = float(bundle.get("duan_smear", 1.0))
     pred_amt_log = 0.65 * bundle["reg_lgb"].predict(X) + 0.35 * bundle["reg_hgb"].predict(X_num)
-    pred_amt = np.expm1(np.clip(pred_amt_log, 0, 16))
+    pred_amt = np.expm1(np.clip(pred_amt_log, 0, 16)) * duan_smear
 
     out = pd.DataFrame({
         "consumer_id": df["consumer_id"],
@@ -168,55 +217,61 @@ def predict_feeder_single(
     feeder_name: str,
     input_energy_kwh: float,
 ) -> dict:
-    """Score a single 11 kV feeder-month record and return AT&C loss, recoverable INR, anomaly & SHAP reasons."""
+    """Score a feeder-month using its stored history first (API-09, API-15, API-16)."""
     artifacts = load_artifacts()
     bundle = artifacts["feeder"]
 
-    raw = pd.DataFrame([{
-        "month": pd.to_datetime(month),
+    req_month = pd.to_datetime(month).replace(day=1)
+    hist_all = bundle.get("known_feeder_history", pd.DataFrame())
+    hist = hist_all[hist_all["feeder_mask_id"].astype(str) == str(feeder_mask_id)].copy() if len(hist_all) else pd.DataFrame()
+    is_known_feeder = len(hist) > 0
+
+    new_row = pd.DataFrame([{
+        "month": req_month,
         "feeder_mask_id": feeder_mask_id,
         "feeder_name": feeder_name,
         "input_energy_kwh": float(input_energy_kwh),
     }])
-    df, _, _, _ = extract_feeder_features(
-        raw, tfidf=bundle["tfidf"], svd=bundle["svd"], fit=False
-    )
+    if is_known_feeder:
+        hist["month"] = pd.to_datetime(hist["month"])
+        hist = hist[hist["month"] != req_month]
+        combined = pd.concat([hist, new_row], ignore_index=True)
+    else:
+        combined = new_row
 
-    te_df = pd.DataFrame(index=df.index)
-    for feat_name, info in bundle["te_maps"].items():
-        col = feat_name.split("_", 1)[1].rsplit("_", 1)[0]
-        te_df[feat_name] = df[col].astype(str).map(info["mapping"]).fillna(info["global_mean"]).values
+    df, _, _, _ = extract_feeder_features(combined, tfidf=bundle["tfidf"], svd=bundle["svd"], fit=False)
+    X_all = _build_feeder_X(df, bundle)
 
-    X_txt = bundle["char_vec"].transform(df["clean_feeder_name"])
-    ridge_df = pd.DataFrame(index=df.index)
-    for t_name, r_model in bundle["ridge_models"].items():
-        ridge_df[f"ridge_name_{t_name}"] = r_model.predict(X_txt)
-
-    X = pd.concat([df[bundle["base_feat_cols"]], te_df, ridge_df], axis=1)[bundle["feat_cols"]]
+    target_idx = df.index[df["month_dt"] == req_month][-1]
+    X = X_all.loc[[target_idx]]
+    row_df = df.loc[[target_idx]]
 
     pred_be = float(np.clip(predict_ensemble(bundle["be_ens"], X)[0], 0.0, 1.0))
     pred_tariff = float(np.clip(predict_ensemble(bundle["tariff_ens"], X)[0], 1.0, 20.0))
     pred_ce = float(np.clip(predict_ensemble(bundle["ce_ens"], X)[0], 0.05, 2.0))
+    pred_atc_direct = float(np.clip(predict_ensemble(bundle["atc_ens"], X)[0], 0.0, 1.0))
 
     pred_billed_kwh = pred_be * float(input_energy_kwh)
     pred_billed_inr = pred_billed_kwh * pred_tariff
     pred_collected_inr = pred_billed_inr * pred_ce
-    pred_atc_pct = (1.0 - pred_be * pred_ce) * 100.0
+    pred_atc_pct = (0.60 * (1.0 - pred_be * pred_ce) + 0.40 * pred_atc_direct) * 100.0
     pred_unbilled_kwh = float(input_energy_kwh) - pred_billed_kwh
-    pred_recoverable_inr = pred_unbilled_kwh * pred_tariff + max(0.0, pred_billed_inr - pred_collected_inr)
+    revenue_at_risk_inr = pred_unbilled_kwh * pred_tariff + max(0.0, pred_billed_inr - pred_collected_inr)
 
-    anom_X = df[bundle["anom_cols"]].fillna(0)
+    anom_X = row_df[bundle["anom_cols"]].fillna(0)
     anom_flag = bool(bundle["iso_forest"].predict(anom_X)[0] == -1)
     anom_score = float(-bundle["iso_forest"].decision_function(anom_X)[0])
 
-    explainer = shap.TreeExplainer(bundle["be_ens"]["lgb_l2"][0])
-    shap_vals = explainer.shap_values(X)
-    reasons = top_shap_reasons(shap_vals, bundle["feat_cols"], top_n=3)[0].split("; ")
+    shap_vals = _averaged_shap(bundle, X)
+    reasons = plain_english_shap_reasons(shap_vals, X, bundle["feat_cols"], top_n=3)[0].split("; ")
 
+    warning = None if is_known_feeder else "Unknown feeder_mask_id: scored without historical load series."
     return {
-        "month": str(month),
+        "month": str(req_month.date()),
         "feeder_mask_id": feeder_mask_id,
         "feeder_name": feeder_name,
+        "is_known_feeder": is_known_feeder,
+        "warning": warning,
         "input_energy_kwh": round(float(input_energy_kwh), 1),
         "pred_billed_energy_kwh": round(pred_billed_kwh, 1),
         "pred_billing_efficiency_pct": round(pred_be * 100.0, 2),
@@ -224,7 +279,7 @@ def predict_feeder_single(
         "pred_atc_loss_pct": round(pred_atc_pct, 2),
         "pred_avg_tariff_inr": round(pred_tariff, 2),
         "pred_unbilled_kwh": round(pred_unbilled_kwh, 1),
-        "pred_recoverable_inr": round(pred_recoverable_inr, 0),
+        "revenue_at_risk_inr": round(revenue_at_risk_inr, 0),
         "anomaly_flag": anom_flag,
         "anomaly_score": round(anom_score, 4),
         "top_shap_reasons": reasons,
@@ -239,18 +294,34 @@ def predict_enforcement_single(
     division: str,
     sub_division: str,
     section: str,
+    strict_location: bool = True,
 ) -> dict:
-    """Score a single planned enforcement inspection for irregularity probabilities and expected INR."""
+    """Score a section/location inspection for likely irregularity type and assessment INR."""
     artifacts = load_artifacts()
     bundle = artifacts["enforcement"]
+
+    c_norm = circle_name.strip().upper()
+    d_norm = division.strip().upper()
+    sd_norm = sub_division.strip().upper()
+    s_norm = section.strip().upper()
+
+    if strict_location and "valid_hierarchy" in bundle:
+        vh = bundle["valid_hierarchy"]
+        if c_norm not in vh["circles"]:
+            raise ValueError(f"Unknown circle_name '{circle_name}'. Use GET /options for valid circles.")
+        if (c_norm, d_norm, sd_norm, s_norm) not in vh["tuples"]:
+            raise ValueError(
+                f"Location mismatch: ({circle_name}, {division}, {sub_division}, {section}) "
+                "is not a valid TPCODL hierarchy combination."
+            )
 
     raw = pd.DataFrame([{
         "consumer_id": consumer_id,
         "inspection_date": pd.to_datetime(inspection_date),
-        "circle_name": circle_name,
-        "division": division,
-        "sub_division": sub_division,
-        "section": section,
+        "circle_name": c_norm,
+        "division": d_norm,
+        "sub_division": sd_norm,
+        "section": s_norm,
     }])
     df, _, _, _ = extract_enforcement_features(raw, freq_maps=bundle["freq_maps"], fit=False)
 
@@ -269,16 +340,17 @@ def predict_enforcement_single(
         {"label": str(bundle["le"].classes_[i]), "confidence": round(float(proba[i]), 4)}
         for i in order[:3]
     ]
+    duan_smear = float(bundle.get("duan_smear", 1.0))
     pred_amt_log = float(0.65 * bundle["reg_lgb"].predict(X)[0] + 0.35 * bundle["reg_hgb"].predict(X_num)[0])
-    pred_amt = float(np.expm1(np.clip(pred_amt_log, 0, 16)))
+    pred_amt = float(np.expm1(np.clip(pred_amt_log, 0, 16)) * duan_smear)
 
     return {
         "consumer_id": consumer_id,
         "inspection_date": str(inspection_date),
-        "circle_name": circle_name,
-        "division": division,
-        "sub_division": sub_division,
-        "section": section,
+        "circle_name": c_norm,
+        "division": d_norm,
+        "sub_division": sd_norm,
+        "section": s_norm,
         "irregularity_predictions": predictions,
         "expected_assessment_inr": round(pred_amt, 0),
         "model_metrics": artifacts["enforcement_metrics"],

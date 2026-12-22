@@ -51,24 +51,22 @@ flowchart TD
 
 ## Quickstart
 
-```powershell
-# 1. Install dependencies
-pip install -r requirements.txt
-
-# 2. Train feeder & enforcement ensembles
-python -m src.train_feeder
-python -m src.train_enforcement
-
-# 3. Generate ranked risk boards (val & test) with SHAP reasons
-python -m src.predict
-
-# 4. Run end-to-end pipeline tests
-python test_pipeline.py
-
-# 5. Start FastAPI backend
-uvicorn api.main:app --reload --port 8000
-
-# 6. Launch Streamlit Risk Board
-streamlit run app.py
-```
+### 1. Data & Model Setup
+1. Place the Statement 3 Parquet files under `data/statement_3/` (`train/`, `val/`, `test/`). *(Masked utility data is excluded from git via `.gitignore`.)*
+2. Install pinned dependencies:
+   ```powershell
+   pip install -r requirements.txt
+   ```
+3. Train the models (or place pre-trained `.joblib` artifacts shared with the jury into `models/`):
+   ```powershell
+   python -m src.train_feeder
+   python -m src.train_enforcement
+   ```
+4. Generate risk boards, run tests, and launch the API / Dashboard:
+   ```powershell
+   python -m src.predict
+   python test_pipeline.py
+   uvicorn api.main:app --reload --port 8000
+   streamlit run app.py
+   ```
 "# LossRadar" 

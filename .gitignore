@@ -30,3 +30,6 @@ env/
 .DS_Store
 Thumbs.db
 *.log
+outputs/inspection_feedback_log.csv
+tocompare with/
+deliverables/
