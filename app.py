@@ -161,10 +161,194 @@ st.markdown(
         margin: 0.35rem 0 0 0;
         opacity: 0.92;
     }
+    /* SevaSense-inspired Bento cards, section dividers, gauges & button polish (theme-safe RGBA) */
+    .lr-section-header {
+        font-size: 0.72rem;
+        text-transform: uppercase;
+        letter-spacing: 0.12em;
+        font-weight: 700;
+        opacity: 0.72;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+        padding-bottom: 0.42rem;
+        margin: 1.15rem 0 0.85rem 0;
+    }
+    .lr-form-title {
+        font-size: 0.74rem;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        color: #38bdf8;
+        font-weight: 700;
+        margin: 0.25rem 0 0.55rem 0;
+    }
+    .lr-bento {
+        background: rgba(148, 163, 184, 0.08);
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-radius: 12px;
+        padding: 1.0rem 1.15rem;
+        min-height: 225px;
+        box-sizing: border-box;
+        margin-bottom: 0.75rem;
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-start;
+    }
+    .lr-bento-tall { min-height: 270px; }
+    .lr-bento-anom { border-top: 3px solid #ef4444; }
+    .lr-bento-ok { border-top: 3px solid #14b8a6; }
+    .lr-bento-title {
+        font-size: 0.86rem;
+        font-weight: 700;
+        margin-bottom: 0.65rem;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.4rem;
+    }
+    .lr-bar-row { margin-bottom: 0.62rem; }
+    .lr-bar-meta {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.8rem;
+        margin-bottom: 0.22rem;
+    }
+    .lr-bar-track {
+        width: 100%;
+        height: 8px;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.22);
+        overflow: hidden;
+    }
+    .lr-bar-fill {
+        height: 100%;
+        border-radius: 999px;
+    }
+    .lr-gauge-num {
+        font-size: 2.05rem;
+        font-weight: 800;
+        line-height: 1.05;
+        margin: 0.15rem 0 0.45rem 0;
+    }
+    .lr-gauge-track {
+        position: relative;
+        width: 100%;
+        height: 12px;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #10b981 0%, #f59e0b 45%, #ef4444 100%);
+        margin: 0.35rem 0 0.28rem 0;
+    }
+    .lr-gauge-pin {
+        position: absolute;
+        top: -4px;
+        width: 4px;
+        height: 20px;
+        border-radius: 2px;
+        background: #ffffff;
+        box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.72);
+        transform: translateX(-50%);
+    }
+    .lr-gauge-scale {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.7rem;
+        opacity: 0.68;
+        margin-bottom: 0.55rem;
+    }
+    .lr-kv {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.8rem;
+        padding: 0.26rem 0;
+        border-bottom: 1px dashed rgba(148, 163, 184, 0.22);
+    }
+    .lr-kv:last-child { border-bottom: none; }
+    .lr-meta-strip {
+        background: rgba(148, 163, 184, 0.08);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 10px;
+        padding: 0.65rem 1rem;
+        font-size: 0.8rem;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.7rem 1.4rem;
+        margin-top: 0.35rem;
+    }
+    .lr-bullet {
+        font-size: 0.8rem;
+        line-height: 1.42;
+        padding: 0.28rem 0.45rem;
+        border-radius: 7px;
+        background: rgba(148, 163, 184, 0.09);
+        margin-bottom: 0.38rem;
+    }
+    button[kind="primary"] {
+        background: linear-gradient(135deg, #2563eb 0%, #0d9488 100%) !important;
+        border: none !important;
+        color: #ffffff !important;
+        font-weight: 600 !important;
+        border-radius: 9px !important;
+        box-shadow: 0 2px 8px rgba(37, 99, 235, 0.26) !important;
+        transition: transform 0.12s ease, box-shadow 0.15s ease !important;
+    }
+    button[kind="primary"]:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 6px 14px rgba(13, 148, 136, 0.32) !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
+
+
+def _conf_bars_html(items: list[tuple[str, float]], color: str = "#2563eb") -> str:
+    """Render clean inline probability / efficiency bars (HTML-escaped, theme-safe)."""
+    parts = []
+    for label, pct in items:
+        clamped = max(0.0, min(100.0, float(pct)))
+        parts.append(
+            f'<div class="lr-bar-row">'
+            f'<div class="lr-bar-meta"><span>{html.escape(str(label))}</span><b>{clamped:.1f}%</b></div>'
+            f'<div class="lr-bar-track"><div class="lr-bar-fill" style="width:{clamped:.1f}%;background:{color};"></div></div>'
+            f'</div>'
+        )
+    return "".join(parts)
+
+
+def _risk_gauge_html(loss_pct: float) -> str:
+    """Render horizontal gradient AT&C loss risk gauge with marker pin."""
+    clamped = max(0.0, min(100.0, float(loss_pct)))
+    if clamped >= 50.0:
+        band, bcls = "HIGH RISK", "lr-badge-bad"
+    elif clamped >= 25.0:
+        band, bcls = "MODERATE", "lr-badge-warn"
+    else:
+        band, bcls = "LOW RISK", "lr-badge-ok"
+    return (
+        f'<div style="display:flex;align-items:baseline;justify-content:space-between;">'
+        f'<div class="lr-gauge-num">{clamped:.1f}%</div>'
+        f'<span class="lr-badge {bcls}">{band}</span></div>'
+        f'<div class="lr-gauge-track"><div class="lr-gauge-pin" style="left:{clamped:.1f}%;"></div></div>'
+        f'<div class="lr-gauge-scale"><span>0% Low</span><span>50%</span><span>100% Severe</span></div>'
+    )
+
+
+def _reason_bullets_html(reasons: list[str] | str) -> str:
+    """Render direction-honest plain-English driver bullets with subtle visual arrows."""
+    items = [r.strip() for r in (reasons.split(";") if isinstance(reasons, str) else reasons) if r.strip()]
+    if not items:
+        return '<div class="lr-bullet">Historical feeder profile (baseline estimate)</div>'
+    out = []
+    for r in items:
+        low = r.lower()
+        if "reduces loss" in low:
+            icon = '<span style="color:#10b981;font-weight:700;">▼</span>'
+        elif "increases loss" in low or "anomaly" in low:
+            icon = '<span style="color:#ef4444;font-weight:700;">▲</span>'
+        elif "stale" in low or "months old" in low:
+            icon = '<span style="color:#f59e0b;font-weight:700;">⏱</span>'
+        else:
+            icon = '<span style="color:#60a5fa;font-weight:700;">•</span>'
+        out.append(f'<div class="lr-bullet">{icon} {html.escape(r)}</div>')
+    return "".join(out)
 
 
 def _style_fig(fig: go.Figure, height: int = 360, title: str | None = None, margin=None) -> go.Figure:
@@ -348,12 +532,13 @@ elif not is_forecast_view and selected_month != "All":
             f"historical slice. Switch to **Forecast: {feeder_fc_month}** to see all {n_feeders_total:,} feeders."
         )
 
-tab_list, tab_map, tab_enf, tab_log, tab_metrics = st.tabs([
-    "📋 Visit List",
-    "🗺️ Area Risk Map",
-    "🎯 Section Risk",
-    "📝 Squad Logger",
-    "📊 Model Metrics",
+tab_list, tab_map, tab_enf, tab_live, tab_log, tab_metrics = st.tabs([
+    "Visit List",
+    "Area Risk Map",
+    "Section Risk",
+    "Live Predictor",
+    "Squad Logger",
+    "Model Metrics",
 ])
 
 # ---------------------------------------------------------------------------
@@ -452,40 +637,57 @@ with tab_list:
         sel_row = filtered_feeder[filtered_feeder["feeder_mask_id"] == chosen_id].iloc[0]
         f_hist = hist_ref[hist_ref["feeder_mask_id"] == chosen_id].sort_values("month")
 
-        # Selected Feeder Spotlight Card (HTML-escaped for safety)
+        # 3-column equal-height Bento breakdown (SevaSense-inspired, theme-safe RGBA)
         is_anom = int(sel_row["anomaly_flag"]) == 1
         is_stale_row = bool(sel_row["is_stale"]) if "is_stale" in sel_row and pd.notna(sel_row["is_stale"]) else False
-        badges = []
+        b_list = []
         if is_anom:
-            badges.append('<span class="lr-badge lr-badge-bad">⚠ Peer-Drop Anomaly</span>')
+            b_list.append('<span class="lr-badge lr-badge-bad">⚠ Anomaly</span>')
         else:
-            badges.append('<span class="lr-badge lr-badge-ok">✓ Normal vs. Peers</span>')
+            b_list.append('<span class="lr-badge lr-badge-ok">✓ Normal</span>')
         if is_stale_row:
-            badges.append(f'<span class="lr-badge lr-badge-warn">⏱ {html.escape(str(sel_row.get("reading_status", "Stale")))}</span>')
+            b_list.append(f'<span class="lr-badge lr-badge-warn">{html.escape(str(sel_row.get("reading_status", "Stale")))}</span>')
         elif "reading_status" in sel_row and pd.notna(sel_row["reading_status"]):
-            badges.append(f'<span class="lr-badge lr-badge-info">{html.escape(str(sel_row["reading_status"]))}</span>')
-        if "prediction_source" in sel_row and pd.notna(sel_row["prediction_source"]):
-            src_txt = "Past-loss forecast" if sel_row["prediction_source"] == "next_month_forecast" else "Unseen estimate"
-            badges.append(f'<span class="lr-badge lr-badge-info">{src_txt}</span>')
+            b_list.append(f'<span class="lr-badge lr-badge-info">{html.escape(str(sel_row["reading_status"]))}</span>')
 
-        reason_html = " · ".join(html.escape(r.strip()) for r in str(sel_row["top_shap_reasons"]).split(";") if r.strip())
-        st.markdown(
-            f"""
-            <div class="lr-feeder-card {'lr-feeder-card-anom' if is_anom else ''}">
-              <div class="lr-feeder-head">
-                <div class="lr-feeder-title">#{int(sel_row['visit_rank'])} · {html.escape(str(sel_row['feeder_mask_id']))} — {html.escape(str(sel_row['feeder_name']))}</div>
-                <div>{''.join(badges)}</div>
-              </div>
-              <div style="font-size:0.86rem;">
-                <b>Predicted Loss:</b> {sel_row['pred_atc_loss_pct']:.1f}% &nbsp;|&nbsp;
-                <b>Revenue at Risk:</b> ₹{sel_row['revenue_at_risk_inr']:,.0f} &nbsp;|&nbsp;
-                <b>History Points:</b> {len(f_hist)} month(s)
-              </div>
-              <div class="lr-reason-list"><b>Why flagged:</b> {reason_html}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        be_val = float(sel_row["pred_billing_efficiency_pct"]) if "pred_billing_efficiency_pct" in sel_row and pd.notna(sel_row["pred_billing_efficiency_pct"]) else max(0.0, 100.0 - float(sel_row["pred_atc_loss_pct"]))
+        ce_val = float(sel_row["pred_collection_efficiency_pct"]) if "pred_collection_efficiency_pct" in sel_row and pd.notna(sel_row["pred_collection_efficiency_pct"]) else 94.0
+        pilot_val = float(sel_row["estimated_pilot_recovery_inr"]) if "estimated_pilot_recovery_inr" in sel_row and pd.notna(sel_row["estimated_pilot_recovery_inr"]) else 0.0
+        last_loss_txt = f"{float(sel_row['last_actual_loss_pct']):.1f}%" if "last_actual_loss_pct" in sel_row and pd.notna(sel_row["last_actual_loss_pct"]) else "N/A (unseen)"
+        src_txt = "Past-loss forecast" if sel_row.get("prediction_source") == "next_month_forecast" else "Unseen estimate"
+
+        st.markdown('<div class="lr-section-header">Selected Feeder Breakdown</div>', unsafe_allow_html=True)
+        bc1, bc2, bc3 = st.columns(3, gap="medium")
+        with bc1:
+            st.markdown(
+                f'<div class="lr-bento {"lr-bento-anom" if is_anom else "lr-bento-ok"}">'
+                f'<div class="lr-bento-title"><span>#{int(sel_row["visit_rank"])} · {html.escape(str(sel_row["feeder_mask_id"]))}</span><span>{"".join(b_list)}</span></div>'
+                f'{_risk_gauge_html(float(sel_row["pred_atc_loss_pct"]))}'
+                f'<div class="lr-kv"><span>Feeder</span><b>{html.escape(str(sel_row["feeder_name"])[:24])}</b></div>'
+                f'<div class="lr-kv"><span>Estimate Type</span><b>{src_txt}</b></div>'
+                f'<div class="lr-kv"><span>Prior Actual Loss</span><b>{last_loss_txt}</b></div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        with bc2:
+            st.markdown(
+                f'<div class="lr-bento lr-bento-ok">'
+                f'<div class="lr-bento-title"><span>Efficiency &amp; Revenue Impact</span><span class="lr-badge lr-badge-info">{len(f_hist)} mo hist</span></div>'
+                f'{_conf_bars_html([("Billing Efficiency", be_val), ("Collection Efficiency", ce_val)], "#14b8a6")}'
+                f'<div class="lr-kv"><span>Revenue at Risk</span><b>₹{float(sel_row["revenue_at_risk_inr"]):,.0f}</b></div>'
+                f'<div class="lr-kv"><span>Est. Recovery (0.2%)</span><b>₹{pilot_val:,.0f}</b></div>'
+                f'<div class="lr-kv"><span>Input Energy</span><b>{float(sel_row["input_energy_kwh"]):,.0f} kWh</b></div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        with bc3:
+            st.markdown(
+                f'<div class="lr-bento {"lr-bento-anom" if is_anom else "lr-bento-ok"}">'
+                f'<div class="lr-bento-title"><span>Plain-English Drivers</span></div>'
+                f'{_reason_bullets_html(str(sel_row["top_shap_reasons"]))}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
 
         d1, d2 = st.columns(2)
         with d1:
@@ -704,7 +906,208 @@ with tab_enf:
         st.dataframe(eh_df.head(100), width="stretch", hide_index=True)
 
 # ---------------------------------------------------------------------------
-# Tab 4: Two-Step Pre-Visit Approval & Squad Outcome Logger
+# Tab 4 (New): Live Predictor — Intake → Bento Results (SevaSense-inspired)
+# ---------------------------------------------------------------------------
+with tab_live:
+    st.subheader("Interactive Live Predictor")
+    st.caption("Score any custom 11 kV feeder or TPCODL section on demand using the exact same model pipeline as the FastAPI backend.")
+
+    live_mode = st.radio(
+        "Prediction Mode",
+        ["Feeder AT&C Loss (Live)", "Section Enforcement Risk (Live)"],
+        horizontal=True,
+        key="live_mode_radio",
+    )
+
+    models_ready = os.path.exists("models/feeder_models.joblib") and os.path.exists("models/enforcement_models.joblib")
+    if not models_ready:
+        st.info(
+            "Local model artifacts (`models/*.joblib`) are not present in this environment (they are git-ignored due to size). "
+            "Run `python -m src.train_feeder && python -m src.train_enforcement` locally to enable live on-demand inference."
+        )
+    elif live_mode.startswith("Feeder"):
+        with st.container(border=True):
+            st.markdown('<div class="lr-form-title">Feeder Intake Parameters</div>', unsafe_allow_html=True)
+            sample_opts = ["(Custom / new feeder)"] + (
+                fc_df.head(50).apply(lambda r: f"{r['feeder_mask_id']} · {r['feeder_name']}", axis=1).tolist()
+            )
+            quick_pick = st.selectbox("Quick-fill from Top-50 Forecast Feeders", sample_opts, key="live_f_pick")
+            if quick_pick != "(Custom / new feeder)":
+                qp_id = quick_pick.split(" · ")[0]
+                qp_row = fc_df[fc_df["feeder_mask_id"] == qp_id].iloc[0]
+                def_id, def_name, def_kwh = str(qp_row["feeder_mask_id"]), str(qp_row["feeder_name"]), float(qp_row["input_energy_kwh"])
+            else:
+                def_id, def_name, def_kwh = "**133201", "11 KV INDUSTRIAL FEEDER", 2550560.0
+
+            lf1, lf2, lf3 = st.columns(3, gap="medium")
+            in_fid = lf1.text_input("Feeder Mask ID", value=def_id, key=f"live_fid_{quick_pick}")
+            in_fname = lf2.text_input("Feeder Name", value=def_name, key=f"live_fn_{quick_pick}")
+            in_month = lf3.text_input("Target Month (YYYY-MM-DD)", value=feeder_fc_month, key="live_fmonth")
+
+            lf4, lf5, lf6, lf7 = st.columns(4, gap="medium")
+            in_kwh = lf4.number_input("Input Energy (kWh)", min_value=1.0, max_value=50_000_000.0, value=def_kwh, step=50000.0, key=f"live_kwh_{quick_pick}")
+            in_billed = lf5.number_input("Billed Energy (kWh, 0 = omit)", min_value=0.0, max_value=50_000_000.0, value=0.0, step=50000.0, key="live_bkwh")
+            in_last_loss = lf6.number_input("Last Month Loss % (-1 = auto)", min_value=-1.0, max_value=100.0, value=-1.0, step=1.0, key="live_lloss")
+            in_mode = lf7.selectbox("Model Mode", ["auto", "forecast", "unseen_estimator"], index=0, key="live_fmode")
+
+            run_feeder = st.button("⚡ Run Feeder Prediction", type="primary", width="stretch", key="btn_live_feeder")
+
+        if run_feeder:
+            try:
+                from src.predict import predict_feeder_single
+                res_f = predict_feeder_single(
+                    month=in_month.strip(),
+                    feeder_mask_id=in_fid.strip(),
+                    feeder_name=in_fname.strip(),
+                    input_energy_kwh=float(in_kwh),
+                    billed_energy_kwh=None if in_billed <= 0 else float(in_billed),
+                    last_month_loss_pct=None if in_last_loss < 0 else float(in_last_loss),
+                    model_mode=in_mode,
+                )
+                st.session_state["live_feeder_result"] = res_f
+            except Exception as ex:
+                st.error(f"Prediction failed: {ex}")
+
+        if "live_feeder_result" in st.session_state:
+            rf = st.session_state["live_feeder_result"]
+            is_anom_l = bool(rf["anomaly_flag"])
+            anom_badge = '<span class="lr-badge lr-badge-bad">⚠ Anomaly</span>' if is_anom_l else '<span class="lr-badge lr-badge-ok">✓ Normal</span>'
+            src_badge = "Forecast" if rf["prediction_source"] == "next_month_forecast" else "Unseen Est."
+
+            st.markdown('<div class="lr-section-header">Live Feeder Prediction &amp; Risk Analysis</div>', unsafe_allow_html=True)
+            if rf.get("warning"):
+                st.warning(rf["warning"])
+
+            rb1, rb2, rb3 = st.columns(3, gap="medium")
+            with rb1:
+                st.markdown(
+                    f'<div class="lr-bento lr-bento-tall {"lr-bento-anom" if is_anom_l else "lr-bento-ok"}">'
+                    f'<div class="lr-bento-title"><span>AT&amp;C Risk Index</span><span>{anom_badge}</span></div>'
+                    f'{_risk_gauge_html(float(rf["pred_atc_loss_pct"]))}'
+                    f'<div class="lr-kv"><span>Prediction Source</span><b>{src_badge}</b></div>'
+                    f'<div class="lr-kv"><span>Known Feeder</span><b>{"Yes" if rf["is_known_feeder"] else "No"}</b></div>'
+                    f'<div class="lr-kv"><span>Anomaly Score</span><b>{rf["anomaly_score"]:.1f}</b></div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            with rb2:
+                st.markdown(
+                    f'<div class="lr-bento lr-bento-tall lr-bento-ok">'
+                    f'<div class="lr-bento-title"><span>Efficiency Breakdown</span></div>'
+                    f'{_conf_bars_html([("Billing Efficiency", rf["pred_billing_efficiency_pct"]), ("Collection Efficiency", rf["pred_collection_efficiency_pct"])], "#14b8a6")}'
+                    f'<div class="lr-kv"><span>Billed Energy</span><b>{rf["pred_billed_energy_kwh"]:,.0f} kWh</b></div>'
+                    f'<div class="lr-kv"><span>Unbilled Energy</span><b>{rf["pred_unbilled_kwh"]:,.0f} kWh</b></div>'
+                    f'<div class="lr-kv"><span>Avg. Tariff</span><b>₹{rf["pred_avg_tariff_inr"]:.2f}/kWh</b></div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            with rb3:
+                st.markdown(
+                    f'<div class="lr-bento lr-bento-tall {"lr-bento-anom" if is_anom_l else "lr-bento-ok"}">'
+                    f'<div class="lr-bento-title"><span>Impact &amp; Drivers</span></div>'
+                    f'<div class="lr-kv"><span>Revenue at Risk</span><b>₹{rf["revenue_at_risk_inr"]:,.0f}</b></div>'
+                    f'<div class="lr-kv" style="margin-bottom:0.45rem;"><span>Est. 0.2% Recovery</span><b>₹{rf["estimated_pilot_recovery_inr"]:,.0f}</b></div>'
+                    f'{_reason_bullets_html(rf["top_shap_reasons"])}'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+
+            st.markdown(
+                f'<div class="lr-meta-strip">'
+                f'<span><b>Feeder:</b> {html.escape(str(rf["feeder_mask_id"]))} · {html.escape(str(rf["feeder_name"]))}</span>'
+                f'<span><b>Month:</b> {html.escape(str(rf["month"]))}</span>'
+                f'<span><b>Input:</b> {rf["input_energy_kwh"]:,.0f} kWh</span>'
+                f'<span><b>Forecast Model P@10:</b> {f_metrics["forecast_precision_at_10pct"]*100:.1f}%</span>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+    else:
+        with st.container(border=True):
+            st.markdown('<div class="lr-form-title">Cascading TPCODL Location Hierarchy</div>', unsafe_allow_html=True)
+            c_opts = sorted(sec_fc_df["circle_name"].dropna().astype(str).unique().tolist())
+            lc1, lc2, lc3, lc4 = st.columns(4, gap="medium")
+            sel_c = lc1.selectbox("Circle", c_opts, key="live_sec_circle")
+            d_opts = sorted(sec_fc_df.loc[sec_fc_df["circle_name"].astype(str) == sel_c, "division"].dropna().astype(str).unique().tolist())
+            sel_d = lc2.selectbox("Division", d_opts, key="live_sec_div")
+            sd_opts = sorted(sec_fc_df.loc[(sec_fc_df["circle_name"].astype(str) == sel_c) & (sec_fc_df["division"].astype(str) == sel_d), "sub_division"].dropna().astype(str).unique().tolist())
+            sel_sd = lc3.selectbox("Sub-Division", sd_opts, key="live_sec_sdiv")
+            s_opts = sorted(sec_fc_df.loc[(sec_fc_df["circle_name"].astype(str) == sel_c) & (sec_fc_df["division"].astype(str) == sel_d) & (sec_fc_df["sub_division"].astype(str) == sel_sd), "section"].dropna().astype(str).unique().tolist())
+            sel_s = lc4.selectbox("Section", s_opts, key="live_sec_name")
+
+            ld1, ld2 = st.columns(2, gap="medium")
+            in_cid = ld1.text_input("Consumer ID (Masked / Demo)", value="CONS_DEMO_001", key="live_cid")
+            in_idate = ld2.text_input("Inspection Date (YYYY-MM-DD)", value=section_fc_month, key="live_idate")
+
+            run_enf = st.button("🎯 Run Section Prediction", type="primary", width="stretch", key="btn_live_enf")
+
+        if run_enf:
+            try:
+                from src.predict import predict_enforcement_single
+                res_e = predict_enforcement_single(
+                    consumer_id=in_cid.strip(),
+                    inspection_date=in_idate.strip(),
+                    circle_name=sel_c,
+                    division=sel_d,
+                    sub_division=sel_sd,
+                    section=sel_s,
+                    strict_location=True,
+                )
+                st.session_state["live_enf_result"] = res_e
+            except Exception as ex:
+                st.error(f"Prediction failed: {ex}")
+
+        if "live_enf_result" in st.session_state:
+            re_out = st.session_state["live_enf_result"]
+            top_pred = re_out["irregularity_predictions"][0]
+            bar_items = [(p["label"], p["confidence"] * 100.0) for p in re_out["irregularity_predictions"]]
+
+            st.markdown('<div class="lr-section-header">Live Section Risk &amp; Irregularity Analysis</div>', unsafe_allow_html=True)
+            eb1, eb2, eb3 = st.columns(3, gap="medium")
+            with eb1:
+                st.markdown(
+                    f'<div class="lr-bento lr-bento-tall lr-bento-ok">'
+                    f'<div class="lr-bento-title"><span>Top-3 Irregularity Probabilities</span></div>'
+                    f'{_conf_bars_html(bar_items, "#2563eb")}'
+                    f'<div style="font-size:0.78rem;opacity:0.78;margin-top:auto;">Honesty note: predicts likely irregularity type, not theft vs. clean (only 3 NOIRR rows in val/).</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            with eb2:
+                st.markdown(
+                    f'<div class="lr-bento lr-bento-tall lr-bento-ok">'
+                    f'<div class="lr-bento-title"><span>Expected Assessment</span><span class="lr-badge lr-badge-info">{html.escape(top_pred["label"])}</span></div>'
+                    f'<div class="lr-gauge-num">₹{re_out["expected_assessment_inr"]:,.0f}</div>'
+                    f'<div class="lr-kv"><span>Top Predicted Type</span><b>{html.escape(top_pred["label"])} ({top_pred["confidence"]*100:.1f}%)</b></div>'
+                    f'<div class="lr-kv"><span>Bill Model</span><b>30/70 Median+Mean</b></div>'
+                    f'<div class="lr-kv"><span>Fwd Jun–Aug Bill MAE</span><b>₹{e_metrics["forward_jun_aug_mae_inr"]:,.0f}</b></div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            with eb3:
+                st.markdown(
+                    f'<div class="lr-bento lr-bento-tall lr-bento-ok">'
+                    f'<div class="lr-bento-title"><span>Verified Model Context</span></div>'
+                    f'<div class="lr-kv"><span>Val Type Accuracy (bal.)</span><b>{e_metrics["classifier_accuracy"]*100:.2f}%</b></div>'
+                    f'<div class="lr-kv"><span>Fwd Unweighted Acc.</span><b>{e_metrics["forward_jun_aug_cls_unweighted_accuracy"]*100:.2f}%</b></div>'
+                    f'<div class="lr-kv"><span>DAE / UUE Recall</span><b>{e_metrics["per_class_recall"]["DAE"]*100:.1f}% / {e_metrics["per_class_recall"]["UUE"]*100:.1f}%</b></div>'
+                    f'<div class="lr-kv"><span>Data Cutoff</span><b>{html.escape(str(e_metrics.get("data_max_month", "—")))}</b></div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+
+            st.markdown(
+                f'<div class="lr-meta-strip">'
+                f'<span><b>Circle:</b> {html.escape(re_out["circle_name"])}</span>'
+                f'<span><b>Division:</b> {html.escape(re_out["division"])}</span>'
+                f'<span><b>Sub-Div:</b> {html.escape(re_out["sub_division"])}</span>'
+                f'<span><b>Section:</b> {html.escape(re_out["section"])}</span>'
+                f'<span><b>Date:</b> {html.escape(re_out["inspection_date"])}</span>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+# ---------------------------------------------------------------------------
+# Tab 5: Two-Step Pre-Visit Approval & Squad Outcome Logger
 # ---------------------------------------------------------------------------
 with tab_log:
     approvals_df_hdr = load_approvals()
