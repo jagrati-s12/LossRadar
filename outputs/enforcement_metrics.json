@@ -1,0 +1,20 @@
+{
+  "val_rows": 10309,
+  "classes": [
+    "DAE",
+    "DT",
+    "FSMTR",
+    "NOIRR",
+    "UUE"
+  ],
+  "classifier_accuracy": 0.8008536230478223,
+  "baseline_majority_accuracy": 0.7657386749442235,
+  "classifier_weighted_f1": 0.7808432321780922,
+  "classifier_macro_f1": 0.3632011035599408,
+  "classifier_log_loss": 0.5124984516240505,
+  "assessment_mae_inr": 18619.554108529406,
+  "baseline_assessment_mae_inr": 20149.714822970218,
+  "assessment_spearman_corr": 0.3765845956196396,
+  "precision_at_10pct_high_value": 0.2203883495145631,
+  "precision_at_20pct_high_value": 0.3173216885007278
+}

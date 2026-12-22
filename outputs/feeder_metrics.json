@@ -1,0 +1,21 @@
+{
+  "val_rows": 1521,
+  "val_feeders": 185,
+  "billing_efficiency_mae": 9.548228137833101,
+  "billing_efficiency_r2": 0.47783174269200557,
+  "baseline_be_mae": 14.05915866431248,
+  "atc_loss_pct_mae": 10.503703395966996,
+  "atc_loss_pct_r2": 0.5035996861690594,
+  "baseline_atc_pct_mae": 16.229940708660358,
+  "billed_energy_kwh_mae": 47699.42771150021,
+  "billed_energy_kwh_r2": 0.939077108134413,
+  "amount_billed_inr_mae": 315680.1277701532,
+  "amount_billed_inr_r2": 0.9191864038817179,
+  "amount_collected_inr_mae": 321626.1890558714,
+  "amount_collected_inr_r2": 0.9061891338501792,
+  "precision_at_10pct_atc": 0.5197368421052632,
+  "precision_at_20pct_atc": 0.5921052631578947,
+  "precision_at_10pct_rec_inr": 0.8026315789473685,
+  "baseline_precision_at_10pct_rec_inr": 0.6052631578947368,
+  "precision_at_20pct_rec_inr": 0.7927631578947368
+}
