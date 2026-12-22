@@ -532,6 +532,34 @@ elif not is_forecast_view and selected_month != "All":
             f"historical slice. Switch to **Forecast: {feeder_fc_month}** to see all {n_feeders_total:,} feeders."
         )
 
+# Role-based Quick Start strip (helps TPCODL officers, managers & squads know where to start)
+with st.expander("New here? Quick Guide by Role — Officers, Managers & Field Squads", expanded=False):
+    g1, g2, g3 = st.columns(3, gap="medium")
+    with g1:
+        st.markdown(
+            '<div class="lr-bento lr-bento-ok" style="min-height:135px;">'
+            '<div class="lr-bento-title"><span>1 · Inspection Squad</span></div>'
+            '<div style="font-size:0.82rem;line-height:1.45;">Open <b>Visit List</b>, click <b>🔥 Top 10 Urgent</b> (fresh meters only), download the printable <b>Dispatch Sheet</b>, inspect, then log findings in <b>Squad Logger</b>.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+    with g2:
+        st.markdown(
+            '<div class="lr-bento lr-bento-ok" style="min-height:135px;">'
+            '<div class="lr-bento-title"><span>2 · Section / Circle Officer (SDO)</span></div>'
+            '<div style="font-size:0.82rem;line-height:1.45;">Pick a feeder in <b>Visit List</b> and click <b>Quick-Approve</b> (generates a copy-ready field brief), or filter <b>Section Risk</b> by your Circle to plan raids.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+    with g3:
+        st.markdown(
+            '<div class="lr-bento lr-bento-ok" style="min-height:135px;">'
+            '<div class="lr-bento-title"><span>3 · Circle Manager</span></div>'
+            '<div style="font-size:0.82rem;line-height:1.45;">Check <b>Area Risk Map</b> for chronic loss zones, test custom readings in <b>Live Predictor</b>, and track recovered ₹ in <b>Squad Logger</b>.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
 tab_list, tab_map, tab_enf, tab_live, tab_log, tab_metrics = st.tabs([
     "Visit List",
     "Area Risk Map",
@@ -545,11 +573,67 @@ tab_list, tab_map, tab_enf, tab_live, tab_log, tab_metrics = st.tabs([
 # Tab 1: Monthly Visit List & Drilldown
 # ---------------------------------------------------------------------------
 with tab_list:
-    col_head, col_dl = st.columns([4, 1])
+    # One-click presets for busy officers (layered cleanly over sidebar filters)
+    preset = st.session_state.get("quick_preset", "all")
+    p_b1, p_b2, p_b3, p_b4 = st.columns(4, gap="small")
+    if p_b1.button("🔥 Top 10 Urgent (Fresh)", width="stretch", type="primary" if preset == "urgent10" else "secondary"):
+        st.session_state["quick_preset"] = "urgent10"
+        preset = "urgent10"
+    if p_b2.button("⚠ Anomalies Only", width="stretch", type="primary" if preset == "anom" else "secondary"):
+        st.session_state["quick_preset"] = "anom"
+        preset = "anom"
+    if p_b3.button("🆕 Unseen Feeders", width="stretch", type="primary" if preset == "unseen" else "secondary"):
+        st.session_state["quick_preset"] = "unseen"
+        preset = "unseen"
+    if p_b4.button("↺ Show All Feeders", width="stretch", type="secondary"):
+        st.session_state["quick_preset"] = "all"
+        preset = "all"
+
+    list_df = filtered_feeder.copy()
+    if preset == "urgent10":
+        if "is_stale" in list_df.columns:
+            list_df = list_df[~list_df["is_stale"].astype(bool)]
+        list_df = list_df.head(10).reset_index(drop=True)
+        list_df["visit_rank"] = range(1, len(list_df) + 1)
+    elif preset == "anom":
+        list_df = list_df[list_df["anomaly_flag"] == 1].reset_index(drop=True)
+        list_df["visit_rank"] = range(1, len(list_df) + 1)
+    elif preset == "unseen" and "prediction_source" in list_df.columns:
+        list_df = list_df[list_df["prediction_source"] == "unseen_feeder_estimate"].reset_index(drop=True)
+        list_df["visit_rank"] = range(1, len(list_df) + 1)
+
+    # Printable officer-ready dispatch sheet (blank columns for field squad sign-off)
+    dispatch_df = pd.DataFrame({
+        "Visit Order": list_df["visit_rank"].head(top_n),
+        "Feeder ID": list_df["feeder_mask_id"].head(top_n),
+        "Feeder Name": list_df["feeder_name"].head(top_n),
+        "Reading Freshness": list_df["reading_status"].head(top_n) if "reading_status" in list_df.columns else list_df["month"].head(top_n),
+        "Predicted Loss %": list_df["pred_atc_loss_pct"].head(top_n),
+        "Money at Risk (INR)": list_df["revenue_at_risk_inr"].head(top_n),
+        "Why Visit (Plain English)": list_df["top_shap_reasons"].head(top_n),
+        "Officer Approval (Name/Date)": "",
+        "Field Finding (DT/DAE/UUE/FSMTR/NOIRR)": "",
+        "Assessed Amount (INR)": "",
+        "Amount Recovered (INR)": "",
+        "Squad Notes": "",
+    }) if len(list_df) > 0 else pd.DataFrame()
+
+    col_head, col_disp, col_dl = st.columns([3.0, 1.35, 1.05])
     with col_head:
         label = f"Coming-Month Visit List ({selected_month})" if is_forecast_view else f"Historical Feeder List ({selected_month})"
         st.subheader(label)
-        st.caption("Ranked by recoverable revenue at risk (₹) with reading-age indicators and direction-honest explanations.")
+        st.caption("Pick who to visit first — sorted by money lost per month (₹), with plain-English reasons.")
+    with col_disp:
+        st.write("")
+        st.download_button(
+            "📋 Field Dispatch Sheet",
+            data=dispatch_df.to_csv(index=False).encode("utf-8") if len(dispatch_df) else b"",
+            file_name=f"lossradar_dispatch_sheet_{selected_month}.csv",
+            mime="text/csv",
+            width="stretch",
+            disabled=(len(dispatch_df) == 0),
+            help="Printable Excel/CSV checklist with blank sign-off & field finding columns for inspection squads.",
+        )
     with col_dl:
         st.write("")
         st.download_button(
@@ -561,10 +645,10 @@ with tab_list:
             disabled=(len(filtered_feeder) == 0),
         )
 
-    if len(filtered_feeder) == 0:
-        st.info("No feeders match your search or filters. Clear the search box or adjust filters to view feeders.")
+    if len(list_df) == 0:
+        st.info("No feeders match your active preset, search, or filters. Click **Show All Feeders** or clear the search box.")
     else:
-        table_df = filtered_feeder.copy()
+        table_df = list_df.copy()
         if "prediction_source" in table_df.columns:
             table_df["source_label"] = table_df["prediction_source"].map({
                 "next_month_forecast": "Forecast",
@@ -626,7 +710,7 @@ with tab_list:
         st.divider()
         st.subheader("Feeder Trajectory & Plain-English Drivers")
         feeder_opts = (
-            filtered_feeder[["feeder_mask_id", "feeder_name"]]
+            list_df[["feeder_mask_id", "feeder_name"]]
             .drop_duplicates()
             .head(100)
             .apply(lambda r: f"{r['feeder_mask_id']} · {r['feeder_name']}", axis=1)
@@ -634,7 +718,7 @@ with tab_list:
         )
         chosen = st.selectbox("Select Feeder for Drilldown", feeder_opts)
         chosen_id = chosen.split(" · ")[0]
-        sel_row = filtered_feeder[filtered_feeder["feeder_mask_id"] == chosen_id].iloc[0]
+        sel_row = list_df[list_df["feeder_mask_id"] == chosen_id].iloc[0]
         f_hist = hist_ref[hist_ref["feeder_mask_id"] == chosen_id].sort_values("month")
 
         # 3-column equal-height Bento breakdown (SevaSense-inspired, theme-safe RGBA)
@@ -688,6 +772,52 @@ with tab_list:
                 f'</div>',
                 unsafe_allow_html=True,
             )
+
+        # Quick-Approve shortcut directly in Visit List (saves officers switching tabs & searching!)
+        with st.container(border=True):
+            qa1, qa2 = st.columns([2.2, 1])
+            with qa1:
+                qa_officer = st.text_input(
+                    "Quick-Approve this Feeder for Field Visit (Approving Officer Name)",
+                    placeholder="e.g. S. Mohanty (SDO) — adds directly to Squad Logger Step 2",
+                    key="qa_officer_name",
+                )
+            with qa2:
+                st.write("")
+                qa_click = st.button("✓ Approve for Field Visit", type="primary", width="stretch", key="btn_qa_approve")
+            if qa_click:
+                if not qa_officer.strip():
+                    st.error("Please enter the approving officer's name first.")
+                else:
+                    ex_qa = load_approvals()
+                    q_fid = str(sel_row["feeder_mask_id"])
+                    q_fname = str(sel_row["feeder_name"])
+                    q_month = str(sel_row["month"])
+                    dup_qa = ex_qa[(ex_qa["feeder_mask_id"].astype(str) == q_fid) & (ex_qa["target_month"].astype(str) == q_month)]
+                    if len(dup_qa) > 0:
+                        app_id_show = str(dup_qa.iloc[0]["approval_id"])
+                        st.warning(f"`{q_fid}` ({q_month}) is already approved (`{app_id_show}`).")
+                    else:
+                        app_id_show = f"APP-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                        pd.DataFrame([{
+                            "approval_id": app_id_show,
+                            "approved_at": datetime.now().isoformat(timespec="seconds"),
+                            "officer_name": qa_officer.strip(),
+                            "feeder_mask_id": q_fid,
+                            "feeder_name": q_fname,
+                            "target_month": q_month,
+                            "status": "APPROVED",
+                        }]).to_csv(APPROVALS_PATH, mode="a", header=not os.path.exists(APPROVALS_PATH), index=False)
+                        st.success(f"Approved `{app_id_show}`! Ready in **Squad Logger → Step 2**.")
+                    brief = (
+                        f"LossRadar Field Brief [{app_id_show}]\n"
+                        f"Feeder: {q_fid} — {q_fname} ({q_month})\n"
+                        f"Predicted Loss: {float(sel_row['pred_atc_loss_pct']):.1f}% | Money at Risk: ₹{float(sel_row['revenue_at_risk_inr']):,.0f}\n"
+                        f"Why Visit: {sel_row['top_shap_reasons']}\n"
+                        f"Approved By: {qa_officer.strip()}"
+                    )
+                    st.caption("Copy-ready WhatsApp / SMS brief for the field squad:")
+                    st.code(brief, language=None)
 
         d1, d2 = st.columns(2)
         with d1:
@@ -817,6 +947,14 @@ with tab_enf:
         "predicts **likely irregularity type and expected assessment value by section** — not individual theft vs. non-theft. "
         "Clean non-theft inspection records from the organisers are needed to distinguish theft from no theft."
     )
+    with st.expander("What do DT, DAE, UUE, FSMTR & NOIRR mean? (Plain-English Cheat Sheet)"):
+        st.markdown(
+            "- **DT (Direct Theft / Hooking):** Bypassing the meter or tapping overhead lines directly.\n"
+            "- **DAE (Dishonest Abstraction of Energy):** Meter tampering, broken seal, or magnet/shunt interference.\n"
+            "- **UUE (Unauthorized Use of Electricity):** Using power outside sanctioned tariff/load (e.g., commercial load on a domestic meter).\n"
+            "- **FSMTR (Faulty / Stopped Meter):** Defective or burnt meter causing under-billing.\n"
+            "- **NOIRR (No Irregularity Found):** Clean check — connection and meter are fine."
+        )
 
     enf_view = st.radio(
         "Enforcement Data Source",
@@ -1172,6 +1310,14 @@ with tab_log:
                             write_h = not os.path.exists(APPROVALS_PATH)
                             row.to_csv(APPROVALS_PATH, mode="a", header=write_h, index=False)
                             st.success(f"Approved `{new_id}` for {f_id} ({f_month}) by {app_officer.strip()}.")
+                            st.caption("Copy-ready WhatsApp / SMS brief for the field squad:")
+                            st.code(
+                                f"LossRadar Field Brief [{new_id}]\n"
+                                f"Feeder: {f_id} — {f_name} ({f_month})\n"
+                                f"Approved By: {app_officer.strip()}\n"
+                                f"Log outcome after visit in Squad Logger -> Step 2.",
+                                language=None,
+                            )
 
     with col_s2:
         with st.container(border=True):
@@ -1195,7 +1341,11 @@ with tab_log:
                     sel_pending = st.selectbox("Select Approved Visit", pending_labels)
                     col_a, col_b = st.columns(2)
                     with col_a:
-                        irreg_obs = st.selectbox("Irregularity Observed", ["DT", "DAE", "UUE", "FSMTR", "NOIRR"])
+                        irreg_obs = st.selectbox(
+                            "Irregularity Observed",
+                            ["DT", "DAE", "UUE", "FSMTR", "NOIRR"],
+                            help="DT=Direct hooking · DAE=Meter tampering · UUE=Unauthorized use · FSMTR=Faulty meter · NOIRR=Clean/none",
+                        )
                         obs_loss = st.number_input("Measured Feeder AT&C Loss % (optional, -1 to skip)", min_value=-1.0, max_value=100.0, value=-1.0, step=0.5)
                         sec_opts = ["(Skip section)"] + (
                             sec_fc_df.apply(lambda r: f"{r['circle_name']} || {r['division']} || {r['sub_division']} || {r['section']}", axis=1).tolist()
@@ -1263,6 +1413,18 @@ with tab_log:
 with tab_metrics:
     st.subheader("LossRadar vs. Baselines (Causal Holdout + Forward-in-Time Tests)")
     st.caption("All scores are computed directly on the exact displayed CSV/API outputs, including baselines that beat LossRadar on MAE.")
+    _p10_lr = f_metrics["forecast_precision_at_10pct"] * 100.0
+    _p10_avg = f_metrics["forecast_baseline_own_avg_p10"] * 100.0
+    _hi_lr = abs(f_metrics["forecast_high_loss_bias_pp"])
+    _hi_avg = abs(f_metrics["forecast_baseline_own_avg_high_loss_bias_pp"])
+    _tot_err = abs(e_metrics["val_completed_total_pred_inr"] / e_metrics["val_completed_total_actual_inr"] - 1.0) * 100.0
+    _p10_gain = (_p10_lr / _p10_avg - 1.0) * 100.0 if _p10_avg > 0 else 0.0
+    st.info(
+        "**Plain-English takeaway for TPCODL managers:** "
+        f"When choosing the **Top-10% feeders to visit next month**, LossRadar catches **{_p10_lr:.1f}%** of the actual worst feeders "
+        f"(vs. **{_p10_avg:.1f}%** using each feeder's past average — **~{_p10_gain:.0f}% better squad targeting**), and keeps error on severe **>60% loss feeders at {_hi_lr:.1f} pts** "
+        f"(vs. **{_hi_avg:.1f} pts** under-prediction for past average). Total forecasted section bills land within **{_tot_err:.1f}%** of real finished-month totals."
+    )
 
     fwd_mae = e_metrics["forward_jun_aug_mae_inr"]
     fwd_base = e_metrics["forward_jun_aug_baseline_median_mae_inr"]
