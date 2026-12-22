@@ -1,4 +1,4 @@
-"""LossRadar Streamlit Risk Board — Feeder AT&C Loss & Irregularity-Risk Intelligence."""
+"""LossRadar Streamlit Risk Board — AT&C Loss & Irregularity-Risk Intelligence."""
 
 from datetime import datetime
 import json
@@ -44,17 +44,23 @@ def load_all_data():
     sec_fc = pd.read_csv("outputs/section_forecast.csv")
     rb_val = pd.read_csv("outputs/feeder_risk_board_val.csv")
     rb_test = pd.read_csv("outputs/feeder_risk_board_test.csv")
+    tr_hist = pd.read_csv("outputs/feeder_history_train.csv") if os.path.exists("outputs/feeder_history_train.csv") else pd.DataFrame()
     enf_val = pd.read_csv("outputs/enforcement_priority_val.csv")
     enf_test = pd.read_csv("outputs/enforcement_priority_test.csv")
     with open("outputs/feeder_metrics.json") as f:
         fm = json.load(f)
     with open("outputs/enforcement_metrics.json") as f:
         em = json.load(f)
-    return fc, area_fc, sec_fc, rb_val, rb_test, enf_val, enf_test, fm, em
+    return fc, area_fc, sec_fc, rb_val, rb_test, tr_hist, enf_val, enf_test, fm, em
 
 
-fc_df, area_fc_df, sec_fc_df, rb_val, rb_test, enf_val, enf_test, f_metrics, e_metrics = load_all_data()
+fc_df, area_fc_df, sec_fc_df, rb_val, rb_test, tr_hist, enf_val, enf_test, f_metrics, e_metrics = load_all_data()
 feeder_section_map = load_feeder_section_map()
+
+# MOD-27: Read dynamic forecast months from generated data (never hardcoded)
+feeder_fc_month = str(fc_df["forecast_month"].iloc[0])
+section_fc_month = str(sec_fc_df["forecast_month"].iloc[0])
+n_feeders_total = int(fc_df["feeder_mask_id"].nunique())
 
 st.title("⚡ LossRadar · AT&C Loss & Irregularity-Risk Intelligence")
 st.caption("Odisha Energy Innovation Hackathon 2027 · Problem Statement 03 (TPCODL) · Team Powerranger")
@@ -63,16 +69,22 @@ st.caption("Odisha Energy Innovation Hackathon 2027 · Problem Statement 03 (TPC
 st.sidebar.header("Filters & Controls")
 view_mode = st.sidebar.selectbox(
     "View / Dataset",
-    ["Forecast: 2026-08-01 (All 1,300 Feeders)", "Historical Validation (val)", "Historical Test (test)"],
+    [f"Forecast: {feeder_fc_month} (All {n_feeders_total:,} Feeders)", "Historical Validation (val)", "Historical Test (test)"],
     index=0,
 )
+
+# UI-10: Full history across train + val + test so ALL 1,300 feeders have drilldown charts
+all_hist_frames = [rb_val, rb_test]
+if len(tr_hist) > 0:
+    all_hist_frames.insert(0, tr_hist)
+full_hist_ref = pd.concat(all_hist_frames, ignore_index=True)
 
 if view_mode.startswith("Forecast"):
     active_df = fc_df.copy()
     active_df["month"] = active_df["forecast_month"]
     is_forecast_view = True
-    hist_ref = pd.concat([rb_val, rb_test], ignore_index=True)
-    selected_month = str(fc_df["forecast_month"].iloc[0])
+    hist_ref = full_hist_ref
+    selected_month = feeder_fc_month
 elif "val" in view_mode:
     active_df = rb_val.copy()
     is_forecast_view = False
@@ -89,36 +101,34 @@ else:
 min_atc = st.sidebar.slider("Min Predicted AT&C Loss (%)", 0, 80, 0, step=5)
 top_n = st.sidebar.slider("Rows in Ranked Table", 10, 200, 25, step=5)
 only_anomalies = st.sidebar.checkbox("Peer-Drop Anomalies Only", value=False)
+hide_stale = st.sidebar.checkbox("Hide Stale Readings (3+ mo old)", value=False) if is_forecast_view else False
 search_query = st.sidebar.text_input("Search Feeder ID / Name", placeholder="e.g. **133201 or INDUSTRIAL")
 
-# UI-03: Search across ALL months (forecast + historical) so feeders missing from one month still appear!
 filtered_feeder = active_df.copy()
 searching_all_months = False
 if search_query.strip():
     q = search_query.strip().upper()
-    if is_forecast_view:
-        pool = active_df.copy()
-    else:
-        pool = active_df.copy()
+    if not is_forecast_view:
         searching_all_months = True
     mask = (
-        pool["feeder_mask_id"].astype(str).str.upper().str.contains(q, na=False, regex=False)
-        | pool["feeder_name"].astype(str).str.upper().str.contains(q, na=False, regex=False)
+        filtered_feeder["feeder_mask_id"].astype(str).str.upper().str.contains(q, na=False, regex=False)
+        | filtered_feeder["feeder_name"].astype(str).str.upper().str.contains(q, na=False, regex=False)
     )
-    filtered_feeder = pool[mask].copy()
-else:
-    if not is_forecast_view and selected_month != "All":
-        filtered_feeder = filtered_feeder[filtered_feeder["month"].astype(str) == selected_month]
+    filtered_feeder = filtered_feeder[mask].copy()
+elif not is_forecast_view and selected_month != "All":
+    filtered_feeder = filtered_feeder[filtered_feeder["month"].astype(str) == selected_month]
 
 if min_atc > 0:
     filtered_feeder = filtered_feeder[filtered_feeder["pred_atc_loss_pct"] >= min_atc]
 if only_anomalies:
     filtered_feeder = filtered_feeder[filtered_feeder["anomaly_flag"] == 1]
+if hide_stale and "is_stale" in filtered_feeder.columns:
+    filtered_feeder = filtered_feeder[~filtered_feeder["is_stale"].astype(bool)]
 
 filtered_feeder = filtered_feeder.sort_values("revenue_at_risk_inr", ascending=False).reset_index(drop=True)
 filtered_feeder["visit_rank"] = range(1, len(filtered_feeder) + 1)
 
-# Top KPI row (4 clean tiles, UI-11, MOD-25)
+# Top KPI row (4 clean tiles)
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Feeders in View", f"{len(filtered_feeder):,}")
 k2.metric(
@@ -130,6 +140,13 @@ k4.metric("Est. Recovery (0.2% Input)", f"₹{filtered_feeder['estimated_pilot_r
 
 if searching_all_months:
     st.caption(f"Searching `{search_query.strip()}` across all months (Visit Month filter bypassed).")
+elif is_forecast_view and "is_stale" in filtered_feeder.columns:
+    n_stale = int(filtered_feeder["is_stale"].astype(bool).sum())
+    if n_stale > 0:
+        st.caption(
+            f"⚠ {n_stale:,} of {len(filtered_feeder):,} feeders rely on readings 3+ months old "
+            "(marked in **Reading Age**; toggle *Hide Stale Readings* in the sidebar to focus on recent feeders)."
+        )
 elif not is_forecast_view and selected_month != "All":
     total_f = active_df["feeder_mask_id"].nunique()
     present_f = active_df.loc[active_df["month"].astype(str) == selected_month, "feeder_mask_id"].nunique()
@@ -137,13 +154,13 @@ elif not is_forecast_view and selected_month != "All":
     if missing_f > 0:
         st.info(
             f"Note: **{missing_f} of {total_f}** feeders have no reading in `{selected_month}` and are absent from this "
-            "historical slice. Switch to **Forecast: 2026-08-01** to see all 1,300 feeders."
+            f"historical slice. Switch to **Forecast: {feeder_fc_month}** to see all {n_feeders_total:,} feeders."
         )
 
 tab_list, tab_map, tab_enf, tab_log, tab_metrics = st.tabs([
     "📋 Monthly Visit List & Drilldown",
     "🗺️ Area × Month Forecast Map",
-    "🎯 Coming-Month Section Risk",
+    "🎯 Next-Month Section Risk",
     "📝 Approvals & Squad Logger",
     "📊 Model Performance",
 ])
@@ -169,32 +186,41 @@ with tab_list:
     if len(filtered_feeder) == 0:
         st.info("No feeders match your search or filters. Clear the search box or adjust filters to view feeders.")
     else:
+        table_df = filtered_feeder.copy()
+        if "prediction_source" in table_df.columns:
+            table_df["source_label"] = table_df["prediction_source"].map({
+                "next_month_forecast": "Past-loss forecast",
+                "unseen_feeder_estimate": "Unseen feeder estimate",
+            }).fillna(table_df["prediction_source"])
+
         rename_map = {
             "visit_rank": "Rank",
             "month": "Month",
             "feeder_mask_id": "Feeder ID",
             "feeder_name": "Feeder Name",
-            "prediction_source": "Source",
+            "source_label": "Estimate Type",
+            "reading_status": "Reading Age",
             "last_observed_month": "Last Reading",
             "input_energy_kwh": "Input (kWh)",
             "last_actual_loss_pct": "Last Loss %",
             "pred_atc_loss_pct": "Predicted Loss %",
             "actual_atc_loss_pct": "Actual Loss %",
             "revenue_at_risk_inr": "Revenue at Risk (₹)",
-            "estimated_pilot_recovery_inr": "Est. 0.2% Recovery (₹)",
             "anomaly_flag": "Anomaly",
             "top_shap_reasons": "Why Flagged",
         }
-        show_cols = ["visit_rank", "month", "feeder_mask_id", "feeder_name"]
+        show_cols = ["visit_rank", "feeder_mask_id", "feeder_name"]
         if is_forecast_view:
-            show_cols += ["prediction_source", "last_observed_month", "last_actual_loss_pct"]
-        show_cols += ["input_energy_kwh", "pred_atc_loss_pct"]
-        if "actual_atc_loss_pct" in filtered_feeder.columns:
+            show_cols += ["reading_status", "source_label", "last_actual_loss_pct"]
+        else:
+            show_cols += ["month"]
+        show_cols += ["pred_atc_loss_pct"]
+        if "actual_atc_loss_pct" in table_df.columns:
             show_cols.append("actual_atc_loss_pct")
         show_cols += ["revenue_at_risk_inr", "anomaly_flag", "top_shap_reasons"]
 
         st.dataframe(
-            filtered_feeder[show_cols].head(top_n).rename(columns=rename_map),
+            table_df[show_cols].head(top_n).rename(columns=rename_map),
             width="stretch",
             hide_index=True,
         )
@@ -211,80 +237,62 @@ with tab_list:
         chosen = st.selectbox("Select Feeder for Drilldown", feeder_opts)
         chosen_id = chosen.split(" · ")[0]
         f_hist = hist_ref[hist_ref["feeder_mask_id"] == chosen_id].sort_values("month")
-        if len(f_hist) == 0:
-            st.caption(
-                f"Historical monthly breakdown for `{chosen_id}` is stored in the `train/` split; "
-                "showing its coming-month forecast summary below."
-            )
-            st.dataframe(
-                fc_df[fc_df["feeder_mask_id"] == chosen_id][[
-                    "forecast_month", "last_observed_month", "last_actual_loss_pct",
-                    "pred_atc_loss_pct", "revenue_at_risk_inr", "anomaly_flag", "top_shap_reasons",
-                ]],
-                width="stretch",
-                hide_index=True,
-            )
-        else:
-            d1, d2 = st.columns(2)
-            with d1:
-                fig_kwh = go.Figure()
-                fig_kwh.add_trace(go.Scatter(
-                    x=f_hist["month"], y=f_hist["input_energy_kwh"],
-                    mode="lines+markers", name="Input Energy (kWh)", line=dict(color="#3B82F6", width=2.5),
-                ))
-                fig_kwh.add_trace(go.Scatter(
-                    x=f_hist["month"], y=f_hist["pred_billed_energy_kwh"],
-                    mode="lines+markers", name="Predicted Billed (kWh)", line=dict(color="#14B8A6", width=2.5),
-                ))
-                fig_kwh.update_layout(
-                    title=f"Energy Input vs. Predicted Billed — {chosen_id}",
-                    height=350, margin=dict(l=20, r=20, t=40, b=55),
-                    legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="left", x=0),
-                )
-                st.plotly_chart(fig_kwh, width="stretch")
 
-            with d2:
-                fig_atc = go.Figure()
-                fig_atc.add_trace(go.Bar(
-                    x=f_hist["month"], y=f_hist["pred_atc_loss_pct"],
-                    name="Predicted AT&C Loss %", marker_color="#EF4444",
-                ))
-                if "actual_atc_loss_pct" in f_hist.columns:
-                    fig_atc.add_trace(go.Scatter(
-                        x=f_hist["month"], y=f_hist["actual_atc_loss_pct"],
-                        mode="lines+markers", name="Actual AT&C Loss %", line=dict(color="#F59E0B", width=2.5),
-                    ))
-                fig_atc.update_layout(
-                    title=f"Monthly AT&C Loss (%) — {chosen_id}",
-                    height=350, margin=dict(l=20, r=20, t=40, b=55),
-                    legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="left", x=0),
-                )
-                st.plotly_chart(fig_atc, width="stretch")
-
-            st.dataframe(
-                f_hist[["month", "pred_atc_loss_pct", "revenue_at_risk_inr", "anomaly_flag", "top_shap_reasons"]]
-                .rename(columns=rename_map),
-                width="stretch",
-                hide_index=True,
+        d1, d2 = st.columns(2)
+        with d1:
+            fig_kwh = go.Figure()
+            fig_kwh.add_trace(go.Scatter(
+                x=f_hist["month"], y=f_hist["input_energy_kwh"],
+                mode="lines+markers", name="Input Energy (kWh)", line=dict(color="#3B82F6", width=2.5),
+            ))
+            fig_kwh.add_trace(go.Scatter(
+                x=f_hist["month"], y=f_hist["pred_billed_energy_kwh"],
+                mode="lines+markers", name="Billed / Predicted Billed (kWh)", line=dict(color="#14B8A6", width=2.5),
+            ))
+            fig_kwh.update_layout(
+                title=f"Energy Input vs. Billed — {chosen_id}",
+                height=350, margin=dict(l=20, r=20, t=40, b=55),
+                legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="left", x=0),
             )
+            st.plotly_chart(fig_kwh, width="stretch")
+
+        with d2:
+            fig_atc = go.Figure()
+            fig_atc.add_trace(go.Bar(
+                x=f_hist["month"], y=f_hist["pred_atc_loss_pct"],
+                name="AT&C Loss %", marker_color="#EF4444",
+            ))
+            if "actual_atc_loss_pct" in f_hist.columns and f_hist["actual_atc_loss_pct"].notna().any():
+                fig_atc.add_trace(go.Scatter(
+                    x=f_hist["month"], y=f_hist["actual_atc_loss_pct"],
+                    mode="lines+markers", name="Actual AT&C Loss %", line=dict(color="#F59E0B", width=2.5),
+                ))
+            fig_atc.update_layout(
+                title=f"Monthly AT&C Loss (%) — {chosen_id}",
+                height=350, margin=dict(l=20, r=20, t=40, b=55),
+                legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="left", x=0),
+            )
+            st.plotly_chart(fig_atc, width="stretch")
+
+        st.dataframe(
+            f_hist[["month", "pred_atc_loss_pct", "revenue_at_risk_inr", "anomaly_flag", "top_shap_reasons"]]
+            .rename(columns=rename_map),
+            width="stretch",
+            hide_index=True,
+        )
 
 # ---------------------------------------------------------------------------
-# Tab 2: Area × Month Forecast Risk Map (UI-14, UI-23)
+# Tab 2: Area × Month Forecast Risk Map
 # ---------------------------------------------------------------------------
 with tab_map:
-    st.subheader("Area × Month AT&C Loss Map (Including 2026-08-01 Forecast)")
+    st.subheader(f"Area × Month AT&C Loss Map (Including {feeder_fc_month} Forecast)")
     if feeder_section_map is None:
         st.caption(
             "Area groups reflect masked feeder ID prefixes because Statement 3 does not include a "
-            "feeder-to-section master table (requested from DISCOM)."
+            "feeder-to-section master table (a mapping table from DISCOM is needed to display place names)."
         )
 
-    top_areas = (
-        area_fc_df.groupby("area_group")["atc_pct"]
-        .mean()
-        .nlargest(20)
-        .index
-    )
+    top_areas = area_fc_df.groupby("area_group")["atc_pct"].mean().nlargest(20).index
     area_pivot = (
         area_fc_df[area_fc_df["area_group"].isin(top_areas)]
         .pivot_table(index="area_group", columns="month", values="atc_pct", aggfunc="mean")
@@ -295,20 +303,20 @@ with tab_map:
             area_pivot,
             color_continuous_scale="YlOrRd",
             aspect="auto",
-            labels=dict(x="Month (2026-08-01 = Forecast)", y="Masked Area Group", color="Mean AT&C Loss %"),
-            title="Top-20 High-Loss Masked Area Groups × Month (Last Column = Next-Month Forecast)",
+            labels=dict(x=f"Month ({feeder_fc_month} = Forecast)", y="Masked Area Group", color="Mean AT&C Loss %"),
+            title=f"Top-20 High-Loss Masked Area Groups × Month (Last Column = {feeder_fc_month} Forecast)",
         )
         fig_area.update_layout(height=500)
         st.plotly_chart(fig_area, width="stretch")
 
-    st.subheader("Top-20 High-Risk Feeders: Last Actual vs. 2026-08-01 Forecast")
+    st.subheader(f"Top-20 High-Risk Feeders: Forecasted AT&C Loss ({feeder_fc_month})")
     top20_fc = fc_df.head(20).copy()
     fig_top20 = go.Figure()
     fig_top20.add_trace(go.Bar(
         y=top20_fc["feeder_mask_id"] + " · " + top20_fc["feeder_name"].str.slice(0, 20),
         x=top20_fc["pred_atc_loss_pct"],
         orientation="h",
-        name="Forecasted AT&C Loss % (2026-08-01)",
+        name=f"Forecasted AT&C Loss % ({feeder_fc_month})",
         marker_color="#DC2626",
     ))
     fig_top20.update_layout(
@@ -320,23 +328,27 @@ with tab_map:
     st.plotly_chart(fig_top20, width="stretch")
 
 # ---------------------------------------------------------------------------
-# Tab 3: Coming-Month Section-Level Enforcement Risk (UI-15, DAT-07)
+# Tab 3: Next-Month Section Risk (UI-26, MOD-27, DAT-07)
 # ---------------------------------------------------------------------------
 with tab_enf:
-    st.subheader("Coming-Month Section Risk Forecast (2026-11-01)")
+    st.subheader(f"Section Risk Forecast ({section_fc_month})")
+    st.caption(
+        f"Note: Feeder data ends `{f_metrics.get('data_max_month', '2026-07-01')}` → feeder forecast `{feeder_fc_month}`. "
+        f"Inspection data ends `{e_metrics.get('data_max_month', '2026-10-01')}` → section forecast `{section_fc_month}`."
+    )
     st.info(
         "Honesty note: Only 3 of 10,309 validation inspections found no irregularity (`NOIRR`), so this model "
         "predicts **likely irregularity type and expected assessment value by section** — not individual theft vs. non-theft. "
-        "Clean non-theft inspection records have been requested from the organisers."
+        "Clean non-theft inspection records from the organisers are needed to distinguish theft from no theft."
     )
 
     enf_view = st.radio(
         "Enforcement Data Source",
-        ["Coming-Month Forecast (2026-11-01)", "Historical Validation (val)", "Historical Test (test)"],
+        [f"Next-Month Forecast ({section_fc_month})", "Historical Validation (val)", "Historical Test (test)"],
         horizontal=True,
     )
 
-    if enf_view.startswith("Coming-Month"):
+    if enf_view.startswith("Next-Month"):
         ef_df = sec_fc_df.copy()
         ec1, ec2 = st.columns(2)
         circles = ["All"] + sorted(ef_df["circle_name"].dropna().astype(str).unique().tolist())
@@ -349,9 +361,24 @@ with tab_enf:
         if sel_irreg != "All":
             ef_df = ef_df[ef_df["likely_irregularity"].astype(str) == sel_irreg]
 
+        # UI-26: Put Section, Likely Type, and Expected Bill FIRST with plain headings so they fit at 1440 px!
+        sec_cols = [
+            "section_rank", "section", "likely_irregularity", "expected_assessment_inr",
+            "confidence", "division", "circle_name", "forecast_month",
+        ]
+        sec_rename = {
+            "section_rank": "Rank",
+            "section": "Section",
+            "likely_irregularity": "Likely Type",
+            "expected_assessment_inr": "Expected Bill (₹)",
+            "confidence": "Confidence",
+            "division": "Division",
+            "circle_name": "Circle",
+            "forecast_month": "Forecast Month",
+        }
         c_left, c_right = st.columns([3, 2])
         with c_left:
-            st.dataframe(ef_df.head(100), width="stretch", hide_index=True)
+            st.dataframe(ef_df[sec_cols].rename(columns=sec_rename).head(100), width="stretch", hide_index=True)
         with c_right:
             if len(ef_df) > 0:
                 irreg_counts = (
@@ -374,7 +401,7 @@ with tab_enf:
         st.dataframe(eh_df.head(100), width="stretch", hide_index=True)
 
 # ---------------------------------------------------------------------------
-# Tab 4: Two-Step Pre-Visit Approval & Squad Outcome Logger (UI-05, UI-20, UI-24, PIP-09)
+# Tab 4: Two-Step Pre-Visit Approval & Squad Outcome Logger
 # ---------------------------------------------------------------------------
 with tab_log:
     st.subheader("Step 1 · Pre-Visit Officer Approval")
@@ -429,6 +456,8 @@ with tab_log:
     logged_app_ids = set(feedback_df["approval_id"].astype(str))
     pending_apps = approvals_df[~approvals_df["approval_id"].astype(str).isin(logged_app_ids)]
 
+    split_lookup = fc_df.set_index("feeder_mask_id")["split"].to_dict()
+
     if len(pending_apps) == 0:
         st.info("No pending approved visits yet. Complete **Step 1** above before logging a field outcome.")
     else:
@@ -469,11 +498,12 @@ with tab_log:
                     c_fb = d_fb = sd_fb = s_fb = ""
                 else:
                     c_fb, d_fb, sd_fb, s_fb = sel_sec_fb.split(" || ")
+                true_split = str(split_lookup.get(f_id, "field"))
                 new_fb = pd.DataFrame([{
                     "approval_id": app_id,
                     "approved_at": app_row["approved_at"],
                     "logged_at": datetime.now().isoformat(timespec="seconds"),
-                    "split": "field",
+                    "split": true_split,
                     "feeder_mask_id": f_id,
                     "month": f_month,
                     "officer_name": officer_nm,
@@ -488,7 +518,6 @@ with tab_log:
                     "section": s_fb,
                     "notes": notes,
                 }])
-                # UI-24: Rewrite cleanly with canonical schema so legacy CSVs never crash
                 combined_fb = pd.concat([feedback_df, new_fb], ignore_index=True)
                 os.makedirs("outputs", exist_ok=True)
                 combined_fb.to_csv(FEEDBACK_LOG_PATH, index=False)
@@ -502,34 +531,38 @@ with tab_log:
         st.dataframe(feedback_df.tail(20), width="stretch", hide_index=True)
 
 # ---------------------------------------------------------------------------
-# Tab 5: Model Performance & Honest Forward Benchmarks
+# Tab 5: Model Performance & Honest Forward Benchmarks (UI-27)
 # ---------------------------------------------------------------------------
 with tab_metrics:
-    st.subheader("LossRadar vs. Baseline (Causal Holdout + Forward-in-Time Tests)")
+    st.subheader("LossRadar vs. Baselines (Causal Holdout + Forward-in-Time Tests)")
     comp_df = pd.DataFrame([
         {"Metric": "Unseen Feeder AT&C MAE (%)", "Model": "Baseline", "Value": f_metrics["baseline_atc_pct_mae"]},
         {"Metric": "Unseen Feeder AT&C MAE (%)", "Model": "LossRadar", "Value": f_metrics["atc_loss_pct_mae"]},
-        {"Metric": "Next-Month Forecast MAE (%)", "Model": "Baseline (Lag-1)", "Value": f_metrics["forecast_baseline_lag1_mae_pct"]},
-        {"Metric": "Next-Month Forecast MAE (%)", "Model": "LossRadar", "Value": f_metrics["forecast_mae_pct"]},
-        {"Metric": "Prec@Top-10% Revenue at Risk (%)", "Model": "Baseline", "Value": f_metrics["baseline_precision_at_10pct_rec_inr"] * 100},
-        {"Metric": "Prec@Top-10% Revenue at Risk (%)", "Model": "LossRadar", "Value": f_metrics["precision_at_10pct_rec_inr"] * 100},
-        {"Metric": "Enforcement Accuracy (%)", "Model": "Baseline", "Value": e_metrics["baseline_majority_accuracy"] * 100},
-        {"Metric": "Enforcement Accuracy (%)", "Model": "LossRadar", "Value": e_metrics["classifier_accuracy"] * 100},
+        {"Metric": "Forecast MAE (%)", "Model": "Lag-1 Baseline", "Value": f_metrics["forecast_baseline_lag1_mae_pct"]},
+        {"Metric": "Forecast MAE (%)", "Model": "Own-Avg Baseline", "Value": f_metrics["forecast_baseline_own_avg_mae_pct"]},
+        {"Metric": "Forecast MAE (%)", "Model": "LossRadar", "Value": f_metrics["forecast_mae_pct"]},
+        {"Metric": "Forecast Prec@Top-10% (%)", "Model": "Lag-1 Baseline", "Value": f_metrics["forecast_baseline_lag1_p10"] * 100},
+        {"Metric": "Forecast Prec@Top-10% (%)", "Model": "Own-Avg Baseline", "Value": f_metrics["forecast_baseline_own_avg_p10"] * 100},
+        {"Metric": "Forecast Prec@Top-10% (%)", "Model": "LossRadar", "Value": f_metrics["forecast_precision_at_10pct"] * 100},
     ])
     fig_comp = px.bar(
         comp_df, x="Metric", y="Value", color="Model", barmode="group",
-        title="Validation Benchmark: LossRadar vs. Baseline",
+        title="Validation Benchmark: LossRadar vs. Baselines",
     )
     fig_comp.update_layout(height=360)
     st.plotly_chart(fig_comp, width="stretch")
 
+    fwd_mae = e_metrics["forward_jun_aug_mae_inr"]
+    fwd_base = e_metrics["forward_jun_aug_baseline_median_mae_inr"]
+    diff_inr = fwd_mae - fwd_base
     a1, a2, a3 = st.columns(3)
     a1.metric("Flagged Mean AT&C (Anomaly)", f"{f_metrics['anomaly_flagged_mean_atc_pct']:.1f}%")
     a2.metric("Unflagged Mean AT&C", f"{f_metrics['anomaly_unflagged_mean_atc_pct']:.1f}%")
+    # UI-27: Numeric negative delta + inverse color renders GREEN when error is below baseline!
     a3.metric(
         "Forward Jun–Aug Bill MAE",
-        f"₹{e_metrics['forward_jun_aug_mae_inr']:,.0f}",
-        delta=f"vs ₹{e_metrics['forward_jun_aug_baseline_median_mae_inr']:,.0f} baseline",
+        f"₹{fwd_mae:,.0f}",
+        delta=f"{diff_inr:,.0f} ₹ vs baseline" if diff_inr < 0 else f"+{diff_inr:,.0f} ₹ vs baseline",
         delta_color="inverse",
     )
 

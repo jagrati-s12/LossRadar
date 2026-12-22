@@ -1,4 +1,4 @@
-"""LossRadar inference, next-month forecasts, peer-based anomalies, and plain-English SHAP."""
+"""LossRadar inference, shared forecast/API scoring, stale flags, and direction-honest SHAP reasons."""
 
 from __future__ import annotations
 
@@ -13,9 +13,6 @@ import shap
 from src.features import extract_feeder_features, extract_enforcement_features
 from src.train_enforcement import predict_hier_bill
 from src.train_feeder import lookup_peer_be
-
-FORECAST_FEEDER_MONTH = "2026-08-01"
-FORECAST_SECTION_MONTH = "2026-11-01"
 
 
 @lru_cache(maxsize=1)
@@ -37,7 +34,6 @@ def load_artifacts() -> dict:
 def _explain_feature_plain_english(
     feat: str, val: float, direction: str, real_mom_pct: float | None = None
 ) -> str:
-    """Translate internal feature name into a verified plain-English reason (MOD-16, MOD-21)."""
     if feat.startswith("te_mask_prefix"):
         return f"Substation/area historical loss pattern ({direction})"
     if feat.startswith("te_mask_suffix"):
@@ -81,12 +77,10 @@ def plain_english_shap_reasons(
     X: pd.DataFrame,
     meta_df: pd.DataFrame,
     feat_names: list[str],
+    pred_atc_pct: np.ndarray | None = None,
     top_n: int = 3,
 ) -> list[str]:
-    """Emit top-N unique plain-English reasons with loss-INCREASING reasons FIRST (MOD-17, MOD-21, MOD-24).
-
-    `loss_shap_vals > 0` ALWAYS means the feature INCREASES AT&C loss.
-    """
+    """Plain-English SHAP reasons matching the prediction direction (MOD-17, MOD-21, MOD-24, MOD-29)."""
     reasons = []
     has_lag1 = meta_df["has_lag1"].values if "has_lag1" in meta_df.columns else np.ones(len(X))
     has_lag2 = meta_df["has_lag2"].values if "has_lag2" in meta_df.columns else np.ones(len(X))
@@ -97,7 +91,6 @@ def plain_english_shap_reasons(
         candidates = []
         for i, val_s in enumerate(row):
             fname = feat_names[i]
-            # MOD-17: Skip missing lags and skip baseline/volatility on first month!
             if fname in {"input_mom_ratio", "has_lag1"} and has_lag1[r_idx] == 0:
                 continue
             if fname == "input_lag2_ratio" and has_lag2[r_idx] == 0:
@@ -108,10 +101,15 @@ def plain_english_shap_reasons(
                 continue
             candidates.append((i, float(val_s)))
 
-        # MOD-24: Put loss-INCREASING drivers FIRST (descending loss_shap > 0), then largest reducing drivers
         inc = sorted([c for c in candidates if c[1] > 0], key=lambda x: x[1], reverse=True)
         dec = sorted([c for c in candidates if c[1] <= 0], key=lambda x: abs(x[1]), reverse=True)
-        ordered = inc + dec
+
+        p_loss = float(pred_atc_pct[r_idx]) if pred_atc_pct is not None else 35.0
+        # MOD-29: Low-loss feeders show BOTH / reducing drivers first; high-loss feeders lead with raising drivers
+        if p_loss < 25.0:
+            ordered = dec[:2] + inc[:1] + dec[2:] + inc[1:]
+        else:
+            ordered = inc[:2] + dec[:1] + inc[2:] + dec[1:]
 
         picked: list[str] = []
         seen_bases: set[str] = set()
@@ -156,12 +154,143 @@ def _build_feeder_X(df: pd.DataFrame, bundle: dict) -> pd.DataFrame:
 
 
 def _averaged_loss_shap(bundle: dict, X: pd.DataFrame) -> np.ndarray:
-    """Average SHAP values across billing, collection, and direct AT&C models (+ = increases loss, MOD-18/24)."""
     s_be_0 = shap.TreeExplainer(bundle["be_ens"]["lgb_l2"][0]).shap_values(X)
     s_be_1 = shap.TreeExplainer(bundle["be_ens"]["lgb_l2"][1]).shap_values(X)
     s_ce_0 = shap.TreeExplainer(bundle["ce_ens"]["lgb_l2"][0]).shap_values(X)
     s_atc_0 = shap.TreeExplainer(bundle["atc_ens"]["lgb_l2"][0]).shap_values(X)
     return -0.35 * s_be_0 - 0.35 * s_be_1 - 0.15 * s_ce_0 + 0.15 * s_atc_0
+
+
+def _reading_status(months_stale: int) -> str:
+    if months_stale <= 1:
+        return "Recent (1 mo)"
+    if months_stale == 2:
+        return "2 mo old"
+    return f"Stale ({months_stale} mo old)"
+
+
+def compute_forecast_row(
+    bundle: dict,
+    forecast_month: str,
+    feeder_mask_id: str,
+    feeder_name: str,
+    split_tag: str,
+    last_obs_dt: pd.Timestamp,
+    lag1_inp: float,
+    lag1_atc: float,
+    lag2_atc: float,
+    lag1_be: float,
+    lag1_ce: float,
+    roll3_atc: float,
+    exp_atc: float,
+    own_med_atc: float,
+    tariff: float,
+    prev_inp: float | None = None,
+    override_inp: float | None = None,
+) -> dict:
+    """SINGLE shared function used by BOTH next_month_forecast.csv and live API (API-26, MOD-28, MOD-29)."""
+    target_dt = pd.Timestamp(forecast_month)
+    p2 = str(feeder_mask_id).replace("*", "")[:2]
+    peer_be = float(lookup_peer_be(bundle["peer_lookup"], pd.Series([p2]), pd.Series([last_obs_dt.month]))[0])
+    lag1_bep = lag1_be - peer_be
+    eff_inp = float(override_inp) if override_inp is not None else float(lag1_inp)
+    months_stale = int((target_dt.year - last_obs_dt.year) * 12 + (target_dt.month - last_obs_dt.month))
+    is_stale = bool(months_stale >= 3)
+
+    f_row = pd.DataFrame([{
+        "lag1_atc": lag1_atc,
+        "lag2_atc": lag2_atc,
+        "lag1_be": lag1_be,
+        "lag1_ce": lag1_ce,
+        "lag1_be_vs_peer": lag1_bep,
+        "roll3_atc": roll3_atc,
+        "expanding_atc": exp_atc,
+        "own_med_atc": own_med_atc,
+        "log_lag1_input": np.log1p(max(0.0, eff_inp)),
+        "sin_month": np.sin(2 * np.pi * target_dt.month / 12.0),
+        "cos_month": np.cos(2 * np.pi * target_dt.month / 12.0),
+    }])[bundle["forecast_cols"]]
+
+    pred_atc = float(np.clip(exp_atc + bundle["forecast_model"].predict(f_row)[0], 0.0, 100.0))
+    tariff_r = round(float(tariff), 2)
+    rev_at_risk = eff_inp * (pred_atc / 100.0) * tariff_r
+    pilot_rec = eff_inp * 0.002 * tariff_r
+    delta = pred_atc - lag1_atc
+
+    # Anomaly: peer billing-efficiency drop OR extreme supply jump/drop (API-16, MOD-09)
+    is_override = override_inp is not None and lag1_inp > 0 and abs(eff_inp - lag1_inp) > 1.0
+    supply_jump = False
+    supply_msg = None
+    if is_override:
+        ratio = eff_inp / lag1_inp
+        if ratio < 0.4 or ratio > 2.5:
+            supply_jump = True
+            supply_msg = f"Extreme supply shift ({ratio:.1f}x vs. prior {lag1_inp:,.0f} kWh) (anomaly)"
+
+    anom_flag = int(lag1_bep < -15.0 or supply_jump)
+    anom_score = round(max(-lag1_bep, 25.0 if supply_jump else -lag1_bep), 2)
+
+    # MOD-29: Direction-honest plain-English reasons (never say "increases loss" when forecast is lower!)
+    reasons = []
+    if supply_msg:
+        reasons.append(supply_msg)
+    if is_stale:
+        reasons.append(f"Stale reading ({last_obs_dt.strftime('%Y-%m')}, {months_stale} months old): loss was {lag1_atc:.0f}%")
+    elif delta < -2.0:
+        reasons.append(f"Forecast {abs(delta):.0f} pts below prior reading ({lag1_atc:.0f}% -> {pred_atc:.0f}%, reduces loss)")
+    elif delta > 2.0:
+        reasons.append(f"Forecast {delta:.0f} pts above prior reading ({lag1_atc:.0f}% -> {pred_atc:.0f}%, increases loss)")
+    elif delta <= -0.5:
+        reasons.append(f"Forecast {abs(delta):.1f} pts below prior {lag1_atc:.0f}% reading (reduces loss)")
+    elif lag1_atc >= 35.0:
+        suffix = "keeps forecast high" if delta < 0 else "keeps forecast high, increases loss"
+        reasons.append(f"Prior reading AT&C loss was {lag1_atc:.0f}% ({suffix})")
+    elif lag1_atc < 25.0:
+        reasons.append(f"Prior reading AT&C loss was low at {lag1_atc:.0f}% (reduces loss)")
+    else:
+        reasons.append(f"Forecast near feeder average ({exp_atc:.0f}% avg)")
+
+    if months_stale == 2:
+        reasons.append(f"Reading from {last_obs_dt.strftime('%Y-%m')} (2 months old)")
+
+    if lag1_bep < -5.0:
+        reasons.append(f"Billed efficiency {abs(lag1_bep):.0f} pts below area peers (increases loss)")
+    elif lag1_bep > 5.0:
+        reasons.append(f"Billed efficiency {lag1_bep:.0f} pts above area peers (reduces loss)")
+
+    if prev_inp is not None and prev_inp > 0 and not is_override:
+        mom = (lag1_inp / prev_inp - 1.0) * 100.0
+        if abs(mom) >= 1.0:
+            verb = f"rose {mom:.0f}%" if mom > 0 else f"fell {abs(mom):.0f}%"
+            reasons.append(f"Supply {verb} vs. prior reading")
+    if eff_inp >= 1_000_000 and len(reasons) < 3:
+        reasons.append(f"High load volume ({eff_inp / 1e6:.2f} MU) drives revenue at risk")
+
+    return {
+        "forecast_month": forecast_month,
+        "feeder_mask_id": feeder_mask_id,
+        "feeder_name": feeder_name,
+        "split": split_tag,
+        "prediction_source": "next_month_forecast",
+        "last_observed_month": last_obs_dt.strftime("%Y-%m-%d"),
+        "data_age_months": months_stale,
+        "is_stale": is_stale,
+        "reading_status": _reading_status(months_stale),
+        "input_energy_kwh": round(eff_inp, 1),
+        "last_actual_loss_pct": round(lag1_atc, 2),
+        "pred_atc_loss_pct": round(pred_atc, 2),
+        "pred_change_pp": round(delta, 2),
+        "pred_billing_efficiency_pct": round(lag1_be, 2),
+        "pred_collection_efficiency_pct": round(lag1_ce, 2),
+        "pred_billed_energy_kwh": round(eff_inp * (lag1_be / 100.0), 1),
+        "pred_unbilled_kwh": round(eff_inp * (1.0 - lag1_be / 100.0), 1),
+        "pred_avg_tariff_inr": tariff_r,
+        "revenue_at_risk_inr": round(rev_at_risk, 0),
+        "estimated_pilot_recovery_inr": round(pilot_rec, 0),
+        "anomaly_flag": anom_flag,
+        "anomaly_score": anom_score,
+        "top_shap_reasons": "; ".join(reasons[:3]),
+    }
 
 
 def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
@@ -183,10 +312,9 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
         pred_unbilled_kwh * pred_tariff
         + np.maximum(0.0, pred_billed_inr - pred_collected_inr)
     )
-    # MOD-25: Single Stage 1 pitch definition = 0.2% of energy supplied * tariff
-    pilot_recovery_inr = df["input_energy_kwh"].values * 0.002 * pred_tariff
+    pred_tariff_r = np.round(pred_tariff, 2)
+    pilot_recovery_inr = df["input_energy_kwh"].values * 0.002 * pred_tariff_r
 
-    # MOD-09: Peer-adjusted billed-unit efficiency drop anomaly flag
     peer_be = lookup_peer_be(bundle["peer_lookup"], df["mask_prefix2_str"], df["month_num"])
     if "billed_energy_kwh" in df.columns:
         true_be_pct = (df["billed_energy_kwh"] / df["input_energy_kwh"]).clip(0, 1).values * 100.0
@@ -199,7 +327,7 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
         anom_score = np.round(-be_gap, 2)
 
     loss_shap = _averaged_loss_shap(bundle, X)
-    reasons = plain_english_shap_reasons(loss_shap, X, df, bundle["feat_cols"], top_n=3)
+    reasons = plain_english_shap_reasons(loss_shap, X, df, bundle["feat_cols"], pred_atc_pct=pred_atc_pct, top_n=3)
 
     out = pd.DataFrame({
         "month": df["month_dt"].dt.strftime("%Y-%m-%d"),
@@ -210,7 +338,7 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
         "pred_billing_efficiency_pct": np.round(pred_be * 100, 2),
         "pred_collection_efficiency_pct": np.round(pred_ce * 100, 2),
         "pred_atc_loss_pct": np.round(pred_atc_pct, 2),
-        "pred_avg_tariff_inr": np.round(pred_tariff, 2),
+        "pred_avg_tariff_inr": pred_tariff_r,
         "pred_unbilled_kwh": np.round(pred_unbilled_kwh, 1),
         "revenue_at_risk_inr": np.round(revenue_at_risk_inr, 0),
         "estimated_pilot_recovery_inr": np.round(pilot_recovery_inr, 0),
@@ -230,128 +358,132 @@ def run_feeder_inference(split: str, bundle: dict) -> pd.DataFrame:
 
 
 def generate_next_month_forecast(bundle: dict, test_board: pd.DataFrame) -> pd.DataFrame:
-    """Generate coming-month (2026-08-01) forecast for ALL 1,300 feeders (MOD-06, MOD-08, UI-25)."""
-    target_dt = pd.Timestamp(FORECAST_FEEDER_MONTH)
-    sin_m = float(np.sin(2 * np.pi * target_dt.month / 12.0))
-    cos_m = float(np.cos(2 * np.pi * target_dt.month / 12.0))
+    """Generate dynamic next-month forecast with strictly 1 row per feeder (PIP-11, MOD-27, MOD-28, API-26)."""
+    forecast_month = bundle["forecast_month"]
+    target_dt = pd.Timestamp(forecast_month)
 
     act = bundle["known_actual_history"].copy()
     act["month_dt"] = pd.to_datetime(act["month"])
-    act = act.sort_values(["feeder_mask_id", "month_dt"]).drop_duplicates(["feeder_mask_id", "month_dt"])
-    act["p2"] = act["feeder_mask_id"].astype(str).str.replace("*", "", regex=False).str[:2]
-    act["month_num"] = act["month_dt"].dt.month
+    # PIP-11: Use ONLY actual results strictly BEFORE forecast_month!
+    act = act[act["month_dt"] < target_dt]
+    act = act.sort_values(["feeder_mask_id", "month_dt"]).drop_duplicates(["feeder_mask_id", "month_dt"], keep="last")
     act["be_pct"] = (act["billed_energy_kwh"] / act["input_energy_kwh"]).clip(0, 1) * 100.0
     act["ce_pct"] = (act["amount_collected_inr"] / act["amount_billed_inr"].replace(0, np.nan)).fillna(1.0).clip(0.05, 2.0) * 100.0
     act["atc_pct"] = (1.0 - (act["be_pct"] / 100.0) * (act["ce_pct"] / 100.0)) * 100.0
     act["tariff"] = (act["amount_billed_inr"] / act["billed_energy_kwh"].replace(0, np.nan)).fillna(5.3).clip(1.0, 20.0)
-    act["peer_be"] = lookup_peer_be(bundle["peer_lookup"], act["p2"], act["month_num"])
-    act["be_vs_peer"] = act["be_pct"] - act["peer_be"]
 
+    known_ids = set(act["feeder_mask_id"].astype(str))
     rows = []
     for fid, g in act.groupby("feeder_mask_id", sort=False):
         g = g.sort_values("month_dt")
         last = g.iloc[-1]
         prev = g.iloc[-2] if len(g) >= 2 and (last["month_dt"] - g.iloc[-2]["month_dt"]).days <= 35 else None
-        lag1_atc = float(last["atc_pct"])
-        lag2_atc = float(prev["atc_pct"]) if prev is not None else np.nan
-        lag1_be = float(last["be_pct"])
-        lag1_ce = float(last["ce_pct"])
-        lag1_bep = float(last["be_vs_peer"])
-        lag1_inp = float(last["input_energy_kwh"])
-        roll3_atc = float(g["atc_pct"].tail(3).mean())
-        exp_atc = float(g["atc_pct"].mean())
-        tariff = float(g["tariff"].tail(3).median())
-        months_stale = int((target_dt.year - last["month_dt"].year) * 12 + (target_dt.month - last["month_dt"].month))
+        row = compute_forecast_row(
+            bundle=bundle,
+            forecast_month=forecast_month,
+            feeder_mask_id=str(fid),
+            feeder_name=str(last["feeder_name"]),
+            split_tag=str(last["split"]),
+            last_obs_dt=last["month_dt"],
+            lag1_inp=float(last["input_energy_kwh"]),
+            lag1_atc=float(last["atc_pct"]),
+            lag2_atc=float(prev["atc_pct"]) if prev is not None else np.nan,
+            lag1_be=float(last["be_pct"]),
+            lag1_ce=float(last["ce_pct"]),
+            roll3_atc=float(g["atc_pct"].tail(3).mean()),
+            exp_atc=float(g["atc_pct"].mean()),
+            own_med_atc=float(g["atc_pct"].median()),
+            tariff=float(g["tariff"].tail(3).median()),
+            prev_inp=float(prev["input_energy_kwh"]) if prev is not None else None,
+        )
+        rows.append(row)
 
-        f_row = pd.DataFrame([{
-            "lag1_atc": lag1_atc,
-            "lag2_atc": lag2_atc,
-            "lag1_be": lag1_be,
-            "lag1_ce": lag1_ce,
-            "lag1_be_vs_peer": lag1_bep,
-            "roll3_atc": roll3_atc,
-            "expanding_atc": exp_atc,
-            "log_lag1_input": np.log1p(max(0.0, lag1_inp)),
-            "sin_month": sin_m,
-            "cos_month": cos_m,
-        }])[bundle["forecast_cols"]]
-        pred_atc = float(np.clip(exp_atc + bundle["forecast_model"].predict(f_row)[0], 0.0, 100.0))
+    # PIP-11: Exclude any test feeder that now has actual/feedback history so NO feeder appears twice!
+    # Score unseen test feeders AT forecast_month so CSV & POST /predict/feeder match 100% identically!
+    tb_unseen = test_board[~test_board["feeder_mask_id"].astype(str).isin(known_ids)]
+    unseen_ids = set(tb_unseen["feeder_mask_id"].astype(str))
+    hist_all = bundle.get("known_feeder_history", pd.DataFrame())
+    if len(unseen_ids) > 0 and len(hist_all) > 0:
+        u_hist = hist_all[hist_all["feeder_mask_id"].astype(str).isin(unseen_ids)].copy()
+        u_hist["month"] = pd.to_datetime(u_hist["month"])
+        u_hist = u_hist[u_hist["month"] < target_dt].sort_values(["feeder_mask_id", "month"])
+        u_latest = u_hist.groupby("feeder_mask_id", sort=False).last().reset_index()
+        last_dt_map = dict(zip(u_latest["feeder_mask_id"].astype(str), u_latest["month"]))
 
-        # Expected unbilled/uncollected value & Stage 1 0.2% energy pilot recovery
-        rev_at_risk = lag1_inp * (pred_atc / 100.0) * tariff
-        pilot_rec = lag1_inp * 0.002 * tariff
-        anom_flag = int(lag1_bep < -15.0)
-        anom_score = round(-lag1_bep, 2)
+        u_new = u_latest[["feeder_mask_id", "feeder_name", "input_energy_kwh"]].copy()
+        u_new["month"] = target_dt
+        u_comb = pd.concat([u_hist[["month", "feeder_mask_id", "feeder_name", "input_energy_kwh"]], u_new], ignore_index=True)
 
-        reason_parts = []
-        if lag1_atc >= 20.0:
-            reason_parts.append(f"Last recorded AT&C loss was {lag1_atc:.0f}% (increases loss)")
-        if lag1_bep < -5.0:
-            reason_parts.append(f"Billed efficiency {abs(lag1_bep):.0f} pts below area peers (increases loss)")
-        if prev is not None:
-            mom = (lag1_inp / max(1.0, float(prev["input_energy_kwh"])) - 1.0) * 100.0
-            if abs(mom) >= 1.0:
-                verb = f"rose {mom:.0f}%" if mom > 0 else f"fell {abs(mom):.0f}%"
-                reason_parts.append(f"Supply {verb} from prior month")
-        if lag1_inp >= 1_000_000:
-            reason_parts.append(f"High load volume ({lag1_inp / 1e6:.2f} MU) drives revenue at risk")
-        if months_stale > 1:
-            reason_parts.append(f"Latest reading is {months_stale} months old ({last['month_dt'].strftime('%Y-%m')})")
-        if not reason_parts:
-            reason_parts.append(f"Expected AT&C loss based on feeder history ({exp_atc:.0f}% avg)")
+        u_df, _, _, _ = extract_feeder_features(u_comb, tfidf=bundle["tfidf"], svd=bundle["svd"], fit=False)
+        u_target = u_df[u_df["month_dt"] == target_dt].reset_index(drop=True)
+        u_X = _build_feeder_X(u_target, bundle)
 
-        rows.append({
-            "forecast_month": FORECAST_FEEDER_MONTH,
-            "feeder_mask_id": fid,
-            "feeder_name": last["feeder_name"],
-            "split": last["split"],
-            "prediction_source": "next_month_forecast",
-            "last_observed_month": last["month_dt"].strftime("%Y-%m-%d"),
-            "data_age_months": months_stale,
-            "input_energy_kwh": round(lag1_inp, 1),
-            "last_actual_loss_pct": round(lag1_atc, 2),
-            "pred_atc_loss_pct": round(pred_atc, 2),
-            "pred_change_pp": round(pred_atc - lag1_atc, 2),
-            "pred_avg_tariff_inr": round(tariff, 2),
-            "revenue_at_risk_inr": round(rev_at_risk, 0),
-            "estimated_pilot_recovery_inr": round(pilot_rec, 0),
-            "anomaly_flag": anom_flag,
-            "anomaly_score": anom_score,
-            "top_shap_reasons": "; ".join(reason_parts[:3]),
-        })
+        p_be = np.clip(predict_ensemble(bundle["be_ens"], u_X), 0.0, 1.0)
+        p_tar = np.clip(predict_ensemble(bundle["tariff_ens"], u_X), 1.0, 20.0)
+        p_ce = np.clip(predict_ensemble(bundle["ce_ens"], u_X), 0.05, 2.0)
+        p_atc_d = np.clip(predict_ensemble(bundle["atc_ens"], u_X), 0.0, 1.0)
 
-    # Add all 182 unseen test feeders anchored on their latest observed month (no billing labels in test/)
-    t_latest = test_board.sort_values("month").groupby("feeder_mask_id", sort=False).last().reset_index()
-    for _, tr in t_latest.iterrows():
-        last_dt = pd.to_datetime(tr["month"])
-        months_stale = int((target_dt.year - last_dt.year) * 12 + (target_dt.month - last_dt.month))
-        rows.append({
-            "forecast_month": FORECAST_FEEDER_MONTH,
-            "feeder_mask_id": tr["feeder_mask_id"],
-            "feeder_name": tr["feeder_name"],
-            "split": "test",
-            "prediction_source": "unseen_feeder_estimate",
-            "last_observed_month": last_dt.strftime("%Y-%m-%d"),
-            "data_age_months": months_stale,
-            "input_energy_kwh": tr["input_energy_kwh"],
-            "last_actual_loss_pct": np.nan,
-            "pred_atc_loss_pct": tr["pred_atc_loss_pct"],
-            "pred_change_pp": np.nan,
-            "pred_avg_tariff_inr": tr["pred_avg_tariff_inr"],
-            "revenue_at_risk_inr": tr["revenue_at_risk_inr"],
-            "estimated_pilot_recovery_inr": tr["estimated_pilot_recovery_inr"],
-            "anomaly_flag": int(tr["anomaly_flag"]),
-            "anomaly_score": tr["anomaly_score"],
-            "top_shap_reasons": tr["top_shap_reasons"],
-        })
+        p_billed_kwh = p_be * u_target["input_energy_kwh"].values
+        p_billed_inr = p_billed_kwh * p_tar
+        p_collected_inr = p_billed_inr * p_ce
+        p_atc_pct = (0.60 * (1.0 - p_be * p_ce) + 0.40 * p_atc_d) * 100.0
+        p_unbilled_kwh = u_target["input_energy_kwh"].values - p_billed_kwh
+        p_rev = p_unbilled_kwh * p_tar + np.maximum(0.0, p_billed_inr - p_collected_inr)
+        p_tar_r = np.round(p_tar, 2)
+        p_pilot = u_target["input_energy_kwh"].values * 0.002 * p_tar_r
+
+        p_peer = lookup_peer_be(bundle["peer_lookup"], u_target["mask_prefix2_str"], u_target["month_num"])
+        p_gap = (p_be * 100.0) - p_peer
+        p_anom = (p_gap < -10.0).astype(int)
+        p_anom_score = np.round(-p_gap, 2)
+
+        u_shap = _averaged_loss_shap(bundle, u_X)
+        u_reasons = plain_english_shap_reasons(u_shap, u_X, u_target, bundle["feat_cols"], pred_atc_pct=p_atc_pct, top_n=3)
+
+        for i in range(len(u_target)):
+            fid = str(u_target.loc[i, "feeder_mask_id"])
+            last_dt = pd.to_datetime(last_dt_map[fid])
+            months_stale = int((target_dt.year - last_dt.year) * 12 + (target_dt.month - last_dt.month))
+            is_stale = bool(months_stale >= 3)
+            reason = str(u_reasons[i])
+            if is_stale:
+                reason = f"Stale reading ({last_dt.strftime('%Y-%m')}, {months_stale} months old); " + reason
+            elif months_stale == 2:
+                reason = f"Reading from {last_dt.strftime('%Y-%m')} (2 months old); " + reason
+            rows.append({
+                "forecast_month": forecast_month,
+                "feeder_mask_id": fid,
+                "feeder_name": str(u_target.loc[i, "feeder_name"]),
+                "split": "test",
+                "prediction_source": "unseen_feeder_estimate",
+                "last_observed_month": last_dt.strftime("%Y-%m-%d"),
+                "data_age_months": months_stale,
+                "is_stale": is_stale,
+                "reading_status": _reading_status(months_stale),
+                "input_energy_kwh": round(float(u_target.loc[i, "input_energy_kwh"]), 1),
+                "last_actual_loss_pct": np.nan,
+                "pred_atc_loss_pct": round(float(p_atc_pct[i]), 2),
+                "pred_change_pp": np.nan,
+                "pred_billing_efficiency_pct": round(float(p_be[i] * 100.0), 2),
+                "pred_collection_efficiency_pct": round(float(p_ce[i] * 100.0), 2),
+                "pred_billed_energy_kwh": round(float(p_billed_kwh[i]), 1),
+                "pred_unbilled_kwh": round(float(p_unbilled_kwh[i]), 1),
+                "pred_avg_tariff_inr": float(p_tar_r[i]),
+                "revenue_at_risk_inr": round(float(p_rev[i]), 0),
+                "estimated_pilot_recovery_inr": round(float(p_pilot[i]), 0),
+                "anomaly_flag": int(p_anom[i]),
+                "anomaly_score": float(p_anom_score[i]),
+                "top_shap_reasons": reason,
+            })
 
     out = pd.DataFrame(rows).sort_values("revenue_at_risk_inr", ascending=False).reset_index(drop=True)
     out.insert(0, "priority_rank", np.arange(1, len(out) + 1))
+    assert out["feeder_mask_id"].nunique() == len(out), "Duplicate feeder found in next_month_forecast!"
     return out
 
 
 def generate_area_month_forecast(bundle: dict, forecast_df: pd.DataFrame) -> pd.DataFrame:
-    """Historical area loss % plus coming-month 2026-08-01 forecasted area loss % (UI-14)."""
+    forecast_month = bundle["forecast_month"]
     act = bundle["known_actual_history"].copy()
     act["month"] = pd.to_datetime(act["month"]).dt.strftime("%Y-%m-%d")
     act["area_group"] = "Masked Group " + act["feeder_mask_id"].astype(str).str.replace("*", "", regex=False).str[:2]
@@ -364,13 +496,41 @@ def generate_area_month_forecast(bundle: dict, forecast_df: pd.DataFrame) -> pd.
     fc = forecast_df.copy()
     fc["area_group"] = "Masked Group " + fc["feeder_mask_id"].astype(str).str.replace("*", "", regex=False).str[:2]
     fc_agg = fc.groupby("area_group")["pred_atc_loss_pct"].mean().reset_index()
-    fc_agg["month"] = FORECAST_FEEDER_MONTH
+    fc_agg["month"] = forecast_month
     fc_agg = fc_agg.rename(columns={"pred_atc_loss_pct": "atc_pct"})
     fc_agg["is_forecast"] = 1
 
     out = pd.concat([hist_agg, fc_agg], ignore_index=True)
     out["atc_pct"] = out["atc_pct"].round(1)
     return out.sort_values(["area_group", "month"]).reset_index(drop=True)
+
+
+def generate_train_history_csv(bundle: dict) -> pd.DataFrame:
+    """Save historical monthly series for all 933 train feeders so UI drilldown covers all 1,300 (UI-10)."""
+    tr = bundle["known_actual_history"].copy()
+    tr = tr[tr["split"] == "train"].copy()
+    tr["month"] = pd.to_datetime(tr["month"]).dt.strftime("%Y-%m-%d")
+    be = (tr["billed_energy_kwh"] / tr["input_energy_kwh"]).clip(0, 1)
+    ce = (tr["amount_collected_inr"] / tr["amount_billed_inr"].replace(0, np.nan)).fillna(1.0).clip(0.05, 2.0)
+    tariff = (tr["amount_billed_inr"] / tr["billed_energy_kwh"].replace(0, np.nan)).fillna(5.3).clip(1.0, 20.0)
+    atc = (1.0 - be * ce) * 100.0
+    rev = tr["input_energy_kwh"] * (atc / 100.0) * tariff
+    p2 = tr["feeder_mask_id"].astype(str).str.replace("*", "", regex=False).str[:2]
+    mnum = pd.to_datetime(tr["month"]).dt.month
+    peer_be = lookup_peer_be(bundle["peer_lookup"], p2, mnum)
+    anom = (be * 100.0 - peer_be < -15.0).astype(int)
+    return pd.DataFrame({
+        "month": tr["month"],
+        "feeder_mask_id": tr["feeder_mask_id"],
+        "feeder_name": tr["feeder_name"],
+        "input_energy_kwh": tr["input_energy_kwh"].round(1),
+        "pred_billed_energy_kwh": tr["billed_energy_kwh"].round(1),
+        "actual_atc_loss_pct": atc.round(2),
+        "pred_atc_loss_pct": atc.round(2),
+        "revenue_at_risk_inr": rev.round(0),
+        "anomaly_flag": anom,
+        "top_shap_reasons": "Historical metered record (train split)",
+    }).sort_values(["feeder_mask_id", "month"]).reset_index(drop=True)
 
 
 def run_enforcement_inference(split: str, bundle: dict) -> pd.DataFrame:
@@ -414,10 +574,10 @@ def run_enforcement_inference(split: str, bundle: dict) -> pd.DataFrame:
 
 
 def generate_section_forecast(bundle: dict) -> pd.DataFrame:
-    """Score every valid TPCODL section for the coming month 2026-11-01 (UI-15, API-24)."""
+    forecast_month = bundle["forecast_month"]
     hier_df = bundle["valid_hierarchy"]["hierarchy_df"].copy()
     hier_df["consumer_id"] = "FORECAST_SECTION"
-    hier_df["inspection_date"] = pd.Timestamp(FORECAST_SECTION_MONTH)
+    hier_df["inspection_date"] = pd.Timestamp(forecast_month)
 
     df, _, _, _ = extract_enforcement_features(hier_df, freq_maps=bundle["freq_maps"], fit=False)
     te_cols_sorted = sorted(bundle.get("te_cols", bundle["cat_cols"]), key=len, reverse=True)
@@ -435,7 +595,7 @@ def generate_section_forecast(bundle: dict) -> pd.DataFrame:
     pred_amt = predict_hier_bill(bundle["hier_bill_model"], df)
 
     out = pd.DataFrame({
-        "forecast_month": FORECAST_SECTION_MONTH,
+        "forecast_month": forecast_month,
         "circle_name": df["circle_name"].astype(str),
         "division": df["division"].astype(str),
         "sub_division": df["sub_division"].astype(str),
@@ -454,33 +614,133 @@ def predict_feeder_single(
     feeder_mask_id: str,
     feeder_name: str,
     input_energy_kwh: float,
+    billed_energy_kwh: float | None = None,
     last_month_loss_pct: float | None = None,
+    model_mode: str = "auto",
 ) -> dict:
-    """Score a feeder-month using stored history & past loss forecast when available (MOD-06/08, API-15/16)."""
+    """Shared live scoring endpoint matching BOTH boards & forecast exactly (API-15, API-16, API-26)."""
     artifacts = load_artifacts()
     bundle = artifacts["feeder"]
-
+    forecast_month = bundle["forecast_month"]
     req_month = pd.to_datetime(month).replace(day=1)
+    req_month_str = req_month.strftime("%Y-%m-%d")
+
     hist_all = bundle.get("known_feeder_history", pd.DataFrame())
     hist = hist_all[hist_all["feeder_mask_id"].astype(str) == str(feeder_mask_id)].copy() if len(hist_all) else pd.DataFrame()
     is_known_feeder = len(hist) > 0
 
+    act_all = bundle.get("known_actual_history", pd.DataFrame())
+    act_hist = act_all[act_all["feeder_mask_id"].astype(str) == str(feeder_mask_id)].copy() if len(act_all) else pd.DataFrame()
+    if len(act_hist) > 0:
+        act_hist["month_dt"] = pd.to_datetime(act_hist["month"])
+        act_hist = act_hist[act_hist["month_dt"] < req_month].sort_values("month_dt").drop_duplicates("month_dt", keep="last")
+
+    use_forecast = (
+        model_mode == "forecast"
+        or (model_mode == "auto" and (last_month_loss_pct is not None or (req_month_str == forecast_month and len(act_hist) > 0)))
+    )
+
+    if use_forecast and (last_month_loss_pct is not None or len(act_hist) > 0):
+        if len(act_hist) > 0:
+            be_s = (act_hist["billed_energy_kwh"] / act_hist["input_energy_kwh"]).clip(0, 1) * 100.0
+            ce_s = (act_hist["amount_collected_inr"] / act_hist["amount_billed_inr"].replace(0, np.nan)).fillna(1.0).clip(0.05, 2.0) * 100.0
+            atc_s = (1.0 - (be_s / 100.0) * (ce_s / 100.0)) * 100.0
+            tar_s = (act_hist["amount_billed_inr"] / act_hist["billed_energy_kwh"].replace(0, np.nan)).fillna(5.3).clip(1.0, 20.0)
+            last_row = act_hist.iloc[-1]
+            prev_row = act_hist.iloc[-2] if len(act_hist) >= 2 and (last_row["month_dt"] - act_hist.iloc[-2]["month_dt"]).days <= 35 else None
+            payload = compute_forecast_row(
+                bundle=bundle,
+                forecast_month=req_month_str,
+                feeder_mask_id=str(feeder_mask_id),
+                feeder_name=str(feeder_name),
+                split_tag=str(last_row["split"]),
+                last_obs_dt=last_row["month_dt"],
+                lag1_inp=float(last_row["input_energy_kwh"]),
+                lag1_atc=float(atc_s.iloc[-1]) if last_month_loss_pct is None else float(last_month_loss_pct),
+                lag2_atc=float(atc_s.iloc[-2]) if prev_row is not None else np.nan,
+                lag1_be=float(be_s.iloc[-1]),
+                lag1_ce=float(ce_s.iloc[-1]),
+                roll3_atc=float(atc_s.tail(3).mean()),
+                exp_atc=float(atc_s.mean()),
+                own_med_atc=float(atc_s.median()),
+                tariff=float(tar_s.tail(3).median()),
+                prev_inp=float(prev_row["input_energy_kwh"]) if prev_row is not None else None,
+                override_inp=float(input_energy_kwh),
+            )
+        else:
+            payload = compute_forecast_row(
+                bundle=bundle,
+                forecast_month=req_month_str,
+                feeder_mask_id=str(feeder_mask_id),
+                feeder_name=str(feeder_name),
+                split_tag="custom",
+                last_obs_dt=(req_month - pd.DateOffset(months=1)),
+                lag1_inp=float(input_energy_kwh),
+                lag1_atc=float(last_month_loss_pct),
+                lag2_atc=np.nan,
+                lag1_be=max(0.0, 100.0 - float(last_month_loss_pct)),
+                lag1_ce=94.0,
+                roll3_atc=float(last_month_loss_pct),
+                exp_atc=float(last_month_loss_pct),
+                own_med_atc=float(last_month_loss_pct),
+                tariff=5.3,
+            )
+
+        # If caller explicitly supplies billed_energy_kwh, check real peer BE drop too (API-16)
+        if billed_energy_kwh is not None:
+            p2 = str(feeder_mask_id).replace("*", "")[:2]
+            peer_be = float(lookup_peer_be(bundle["peer_lookup"], pd.Series([p2]), pd.Series([req_month.month]))[0])
+            gap = (float(billed_energy_kwh) / float(input_energy_kwh) * 100.0) - peer_be
+            if gap < -15.0:
+                payload["anomaly_flag"] = 1
+                payload["anomaly_score"] = max(float(payload["anomaly_score"]), round(-gap, 2))
+
+        return {
+            "month": req_month_str,
+            "feeder_mask_id": feeder_mask_id,
+            "feeder_name": feeder_name,
+            "is_known_feeder": is_known_feeder,
+            "prediction_source": "next_month_forecast",
+            "warning": None if is_known_feeder else "Unknown feeder_mask_id: scored using supplied last_month_loss_pct.",
+            "input_energy_kwh": payload["input_energy_kwh"],
+            "pred_billed_energy_kwh": payload["pred_billed_energy_kwh"],
+            "pred_billing_efficiency_pct": payload["pred_billing_efficiency_pct"],
+            "pred_collection_efficiency_pct": payload["pred_collection_efficiency_pct"],
+            "pred_atc_loss_pct": payload["pred_atc_loss_pct"],
+            "pred_avg_tariff_inr": payload["pred_avg_tariff_inr"],
+            "pred_unbilled_kwh": payload["pred_unbilled_kwh"],
+            "revenue_at_risk_inr": payload["revenue_at_risk_inr"],
+            "estimated_pilot_recovery_inr": payload["estimated_pilot_recovery_inr"],
+            "anomaly_flag": bool(payload["anomaly_flag"]),
+            "anomaly_score": payload["anomaly_score"],
+            "top_shap_reasons": payload["top_shap_reasons"].split("; "),
+            "model_metrics": artifacts["feeder_metrics"],
+        }
+
+    # Unseen-feeder estimator path (matches feeder_risk_board_val.csv & test.csv EXACTLY -> API-15!)
     new_row = pd.DataFrame([{
         "month": req_month,
         "feeder_mask_id": feeder_mask_id,
         "feeder_name": feeder_name,
         "input_energy_kwh": float(input_energy_kwh),
     }])
+    last_hist_dt = None
+    last_hist_inp = None
     if is_known_feeder:
         hist["month"] = pd.to_datetime(hist["month"])
-        hist = hist[hist["month"] != req_month]
+        prior_hist = hist[hist["month"] != req_month].sort_values("month")
+        ref_input = float(prior_hist["input_energy_kwh"].median()) if len(prior_hist) else float(input_energy_kwh)
+        if len(prior_hist):
+            last_hist_dt = prior_hist["month"].iloc[-1]
+            last_hist_inp = float(prior_hist["input_energy_kwh"].iloc[-1])
+        hist = prior_hist
         combined = pd.concat([hist, new_row], ignore_index=True)
     else:
+        ref_input = float(input_energy_kwh)
         combined = new_row
 
     df, _, _, _ = extract_feeder_features(combined, tfidf=bundle["tfidf"], svd=bundle["svd"], fit=False)
     X_all = _build_feeder_X(df, bundle)
-
     target_idx = df.index[df["month_dt"] == req_month][-1]
     X = X_all.loc[[target_idx]]
     row_df = df.loc[[target_idx]]
@@ -489,85 +749,59 @@ def predict_feeder_single(
     pred_tariff = float(np.clip(predict_ensemble(bundle["tariff_ens"], X)[0], 1.0, 20.0))
     pred_ce = float(np.clip(predict_ensemble(bundle["ce_ens"], X)[0], 0.05, 2.0))
     pred_atc_direct = float(np.clip(predict_ensemble(bundle["atc_ens"], X)[0], 0.0, 1.0))
-    pred_atc_pct = (0.60 * (1.0 - pred_be * pred_ce) + 0.40 * pred_atc_direct) * 100.0
-    prediction_source = "unseen_feeder_estimate"
-
-    # Use past-loss next-month forecaster if actual history exists or caller provides last_month_loss_pct
-    act_all = bundle.get("known_actual_history", pd.DataFrame())
-    act_hist = act_all[act_all["feeder_mask_id"].astype(str) == str(feeder_mask_id)].copy() if len(act_all) else pd.DataFrame()
-    if last_month_loss_pct is not None or len(act_hist) > 0:
-        if last_month_loss_pct is not None:
-            lag1_atc = float(last_month_loss_pct)
-            lag2_atc = np.nan
-            lag1_be = max(0.0, 100.0 - lag1_atc)
-            lag1_ce = 94.0
-            exp_atc = lag1_atc
-            roll3_atc = lag1_atc
-        else:
-            act_hist["month_dt"] = pd.to_datetime(act_hist["month"])
-            act_hist = act_hist[act_hist["month_dt"] < req_month].sort_values("month_dt")
-            if len(act_hist) > 0:
-                be_s = (act_hist["billed_energy_kwh"] / act_hist["input_energy_kwh"]).clip(0, 1) * 100.0
-                ce_s = (act_hist["amount_collected_inr"] / act_hist["amount_billed_inr"].replace(0, np.nan)).fillna(1.0).clip(0.05, 2.0) * 100.0
-                atc_s = (1.0 - (be_s / 100.0) * (ce_s / 100.0)) * 100.0
-                lag1_atc = float(atc_s.iloc[-1])
-                lag2_atc = float(atc_s.iloc[-2]) if len(atc_s) >= 2 else np.nan
-                lag1_be = float(be_s.iloc[-1])
-                lag1_ce = float(ce_s.iloc[-1])
-                exp_atc = float(atc_s.mean())
-                roll3_atc = float(atc_s.tail(3).mean())
-            else:
-                lag1_atc = None
-        if lag1_atc is not None:
-            p2 = str(feeder_mask_id).replace("*", "")[:2]
-            peer_be = float(lookup_peer_be(bundle["peer_lookup"], pd.Series([p2]), pd.Series([req_month.month]))[0])
-            f_row = pd.DataFrame([{
-                "lag1_atc": lag1_atc,
-                "lag2_atc": lag2_atc,
-                "lag1_be": lag1_be,
-                "lag1_ce": lag1_ce,
-                "lag1_be_vs_peer": lag1_be - peer_be,
-                "roll3_atc": roll3_atc,
-                "expanding_atc": exp_atc,
-                "log_lag1_input": np.log1p(max(0.0, float(input_energy_kwh))),
-                "sin_month": np.sin(2 * np.pi * req_month.month / 12.0),
-                "cos_month": np.cos(2 * np.pi * req_month.month / 12.0),
-            }])[bundle["forecast_cols"]]
-            pred_atc_pct = float(np.clip(exp_atc + bundle["forecast_model"].predict(f_row)[0], 0.0, 100.0))
-            pred_be = float(np.clip(1.0 - pred_atc_pct / 100.0, 0.0, 1.0))
-            prediction_source = "next_month_forecast"
 
     pred_billed_kwh = pred_be * float(input_energy_kwh)
     pred_billed_inr = pred_billed_kwh * pred_tariff
     pred_collected_inr = pred_billed_inr * pred_ce
+    pred_atc_pct = (0.60 * (1.0 - pred_be * pred_ce) + 0.40 * pred_atc_direct) * 100.0
     pred_unbilled_kwh = float(input_energy_kwh) - pred_billed_kwh
     revenue_at_risk_inr = pred_unbilled_kwh * pred_tariff + max(0.0, pred_billed_inr - pred_collected_inr)
     pred_tariff_r = round(pred_tariff, 2)
     pilot_recovery_inr = float(input_energy_kwh) * 0.002 * pred_tariff_r
 
+    # Anomaly: peer BE drop (using actual billed_energy_kwh if provided!) + extreme supply shift (API-16)
     p2 = str(feeder_mask_id).replace("*", "")[:2]
     peer_be = float(lookup_peer_be(bundle["peer_lookup"], pd.Series([p2]), pd.Series([req_month.month]))[0])
-    be_gap = (pred_be * 100.0) - peer_be
-    anom_flag = bool(be_gap < -10.0)
-    anom_score = round(-be_gap, 2)
+    if billed_energy_kwh is not None:
+        be_gap = (float(billed_energy_kwh) / float(input_energy_kwh) * 100.0) - peer_be
+        be_anom = be_gap < -15.0
+    else:
+        be_gap = (pred_be * 100.0) - peer_be
+        be_anom = be_gap < -10.0
+
+    supply_ratio = float(input_energy_kwh) / max(1.0, ref_input)
+    is_supply_override = last_hist_inp is not None and abs(float(input_energy_kwh) - last_hist_inp) > 1.0
+    supply_anom = is_known_feeder and is_supply_override and (supply_ratio < 0.4 or supply_ratio > 2.5)
+    anom_flag = bool(be_anom or supply_anom)
+    anom_score = round(max(-be_gap, 25.0 if supply_anom else -be_gap), 2)
 
     loss_shap = _averaged_loss_shap(bundle, X)
-    reasons = plain_english_shap_reasons(loss_shap, X, row_df, bundle["feat_cols"], top_n=3)[0].split("; ")
+    reasons_str = plain_english_shap_reasons(loss_shap, X, row_df, bundle["feat_cols"], pred_atc_pct=np.array([pred_atc_pct]), top_n=3)[0]
+    if is_known_feeder and req_month_str == forecast_month and last_hist_dt is not None:
+        m_stale = int((req_month.year - last_hist_dt.year) * 12 + (req_month.month - last_hist_dt.month))
+        if m_stale >= 3:
+            reasons_str = f"Stale reading ({last_hist_dt.strftime('%Y-%m')}, {m_stale} months old); " + reasons_str
+        elif m_stale == 2:
+            reasons_str = f"Reading from {last_hist_dt.strftime('%Y-%m')} (2 months old); " + reasons_str
+    reasons = reasons_str.split("; ")
+    if supply_anom:
+        reasons.insert(0, f"Extreme supply shift ({supply_ratio:.1f}x vs. feeder median) (anomaly)")
+        reasons = reasons[:3]
 
     warning = None if is_known_feeder else "Unknown feeder_mask_id: scored without historical load series."
     return {
-        "month": str(req_month.date()),
+        "month": req_month_str,
         "feeder_mask_id": feeder_mask_id,
         "feeder_name": feeder_name,
         "is_known_feeder": is_known_feeder,
-        "prediction_source": prediction_source,
+        "prediction_source": "unseen_feeder_estimate",
         "warning": warning,
         "input_energy_kwh": round(float(input_energy_kwh), 1),
         "pred_billed_energy_kwh": round(pred_billed_kwh, 1),
         "pred_billing_efficiency_pct": round(pred_be * 100.0, 2),
         "pred_collection_efficiency_pct": round(pred_ce * 100.0, 2),
         "pred_atc_loss_pct": round(pred_atc_pct, 2),
-        "pred_avg_tariff_inr": round(pred_tariff, 2),
+        "pred_avg_tariff_inr": pred_tariff_r,
         "pred_unbilled_kwh": round(pred_unbilled_kwh, 1),
         "revenue_at_risk_inr": round(revenue_at_risk_inr, 0),
         "estimated_pilot_recovery_inr": round(pilot_recovery_inr, 0),
@@ -662,17 +896,20 @@ def main() -> None:
         e_out.to_csv(f"outputs/enforcement_priority_{split}.csv", index=False)
         print(f"  Saved feeder_risk_board_{split}.csv ({len(f_out)} rows) and enforcement_priority_{split}.csv ({len(e_out)} rows)")
 
-    print("Generating coming-month forecasts...")
+    print("Generating dynamic forecasts & train history...")
     fc_df = generate_next_month_forecast(feeder_bundle, test_f_out)
     fc_df.to_csv("outputs/next_month_forecast.csv", index=False)
     area_fc_df = generate_area_month_forecast(feeder_bundle, fc_df)
     area_fc_df.to_csv("outputs/area_month_forecast.csv", index=False)
+    tr_hist_df = generate_train_history_csv(feeder_bundle)
+    tr_hist_df.to_csv("outputs/feeder_history_train.csv", index=False)
     sec_fc_df = generate_section_forecast(enf_bundle)
     sec_fc_df.to_csv("outputs/section_forecast.csv", index=False)
     print(
-        f"  Saved next_month_forecast.csv ({len(fc_df)} feeders for {FORECAST_FEEDER_MONTH}), "
+        f"  Saved next_month_forecast.csv ({len(fc_df)} unique feeders for {feeder_bundle['forecast_month']}), "
+        f"feeder_history_train.csv ({len(tr_hist_df)} rows), "
         f"area_month_forecast.csv ({len(area_fc_df)} rows), "
-        f"section_forecast.csv ({len(sec_fc_df)} sections for {FORECAST_SECTION_MONTH})"
+        f"section_forecast.csv ({len(sec_fc_df)} sections for {enf_bundle['forecast_month']})"
     )
 
 

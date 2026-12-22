@@ -96,6 +96,7 @@ def train_diverse_ensemble(
     y: np.ndarray,
     groups: pd.Series,
     X_val: pd.DataFrame,
+    sample_weight: np.ndarray | None = None,
     n_splits: int = 5,
 ) -> tuple[dict, np.ndarray]:
     gkf = GroupKFold(n_splits=n_splits)
@@ -121,14 +122,15 @@ def train_diverse_ensemble(
     for fold, (tr_idx, va_idx) in enumerate(gkf.split(X, y, groups)):
         X_tr_f, y_tr_f = X.iloc[tr_idx], y[tr_idx]
         X_va_f, y_va_f = X.iloc[va_idx], y[va_idx]
+        w_f = sample_weight[tr_idx] if sample_weight is not None else None
 
         m_l2 = lgb.LGBMRegressor(**base_params, objective="regression", random_state=42 + fold)
-        m_l2.fit(X_tr_f, y_tr_f, eval_set=[(X_va_f, y_va_f)], callbacks=[lgb.early_stopping(60, verbose=False)])
+        m_l2.fit(X_tr_f, y_tr_f, sample_weight=w_f, eval_set=[(X_va_f, y_va_f)], callbacks=[lgb.early_stopping(60, verbose=False)])
         lgb_l2_models.append(m_l2)
         p_l2 += m_l2.predict(X_val) / n_splits
 
         m_l1 = lgb.LGBMRegressor(**base_params, objective="regression_l1", random_state=142 + fold)
-        m_l1.fit(X_tr_f, y_tr_f, eval_set=[(X_va_f, y_va_f)], callbacks=[lgb.early_stopping(60, verbose=False)])
+        m_l1.fit(X_tr_f, y_tr_f, sample_weight=w_f, eval_set=[(X_va_f, y_va_f)], callbacks=[lgb.early_stopping(60, verbose=False)])
         lgb_l1_models.append(m_l1)
         p_l1 += m_l1.predict(X_val) / n_splits
 
@@ -143,12 +145,12 @@ def train_diverse_ensemble(
             validation_fraction=0.15,
             random_state=242 + fold,
         )
-        m_hgb.fit(X_tr_f, y_tr_f)
+        m_hgb.fit(X_tr_f, y_tr_f, sample_weight=w_f)
         hgb_models.append(m_hgb)
         p_hgb += m_hgb.predict(X_val) / n_splits
 
     m_et = ExtraTreesRegressor(n_estimators=200, max_depth=16, min_samples_leaf=8, n_jobs=1, random_state=42)
-    m_et.fit(X.fillna(0), y)
+    m_et.fit(X.fillna(0), y, sample_weight=sample_weight)
     et_models.append(m_et)
     p_et = m_et.predict(X_val.fillna(0))
 
@@ -161,8 +163,12 @@ def train_diverse_ensemble(
     }, val_pred
 
 
-def _ingest_feeder_feedback(train_raw: pd.DataFrame, all_input_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
-    """Use logged squad audit outcomes as real labeled training rows (PIP-09, UI-24)."""
+def _ingest_feeder_feedback(
+    train_raw: pd.DataFrame,
+    all_input_df: pd.DataFrame,
+    val_feeder_ids: set[str],
+) -> tuple[pd.DataFrame, int]:
+    """Use logged squad audit outcomes as real labeled rows, strictly excluding val feeders (PIP-09, PIP-12)."""
     fb = load_feedback_log()
     if len(fb) == 0:
         return train_raw, 0
@@ -179,8 +185,8 @@ def _ingest_feeder_feedback(train_raw: pd.DataFrame, all_input_df: pd.DataFrame)
     )
     for _, r in fb.iterrows():
         fid = str(r["feeder_mask_id"])
-        # Do not leak val holdout labels if explicitly tagged val
-        if str(r.get("split", "")).lower() == "val":
+        # PIP-12: Always keep validation feeders out of training regardless of split label
+        if fid in val_feeder_ids or str(r.get("split", "")).lower() == "val":
             continue
         if fid not in input_lookup.index:
             continue
@@ -246,11 +252,13 @@ def lookup_peer_be(peer_lookup: dict, p2_series: pd.Series, month_num_series: pd
 
 
 def train_next_month_forecaster(
-    train_raw: pd.DataFrame, val_raw: pd.DataFrame, peer_lookup: dict
+    train_raw: pd.DataFrame, val_raw: pd.DataFrame, peer_lookup: dict, forecast_month: str
 ) -> tuple[lgb.LGBMRegressor, list[str], dict]:
-    """Train residual next-month AT&C forecaster (month t -> t+1) using actual past loss (MOD-06, MOD-08)."""
+    """Train high-loss-weighted residual next-month AT&C forecaster (MOD-06, MOD-08, MOD-26)."""
     df = pd.concat([train_raw, val_raw], ignore_index=True)
     df["month_dt"] = pd.to_datetime(df["month"])
+    # PIP-11: Use only rows strictly before forecast_month for forecasting
+    df = df[df["month_dt"] < pd.Timestamp(forecast_month)]
     df = df.sort_values(["feeder_mask_id", "month_dt"]).drop_duplicates(["feeder_mask_id", "month_dt"]).reset_index(drop=True)
 
     df["p2"] = df["feeder_mask_id"].astype(str).str.replace("*", "", regex=False).str[:2]
@@ -275,6 +283,7 @@ def train_next_month_forecaster(
         r["lag1_input"] = r["input_energy_kwh"].shift(1)
         r["roll3_atc"] = r["atc_pct"].shift(1).rolling(3, min_periods=1).mean()
         r["expanding_atc"] = r["atc_pct"].shift(1).expanding(min_periods=1).mean()
+        r["own_med_atc"] = r["atc_pct"].shift(1).expanding(min_periods=1).median()
         frames.append(r.reset_index())
 
     fdf = pd.concat(frames, ignore_index=True)
@@ -285,14 +294,17 @@ def train_next_month_forecaster(
 
     f_cols = [
         "lag1_atc", "lag2_atc", "lag1_be", "lag1_ce", "lag1_be_vs_peer",
-        "roll3_atc", "expanding_atc", "log_lag1_input", "sin_month", "cos_month",
+        "roll3_atc", "expanding_atc", "own_med_atc", "log_lag1_input", "sin_month", "cos_month",
     ]
 
-    # Forward-in-time test: train <= 2026-04-01, test on May-Jul 2026
-    cutoff = pd.Timestamp("2026-04-01")
+    # Forward-in-time test: latest 3 observed months
+    max_obs = fdf["month_dt"].max()
+    cutoff = max_obs - pd.DateOffset(months=3)
     tr_mask = fdf["month_dt"] <= cutoff
     te_mask = fdf["month_dt"] > cutoff
 
+    # MOD-06: Upweight high-loss rows (>50%) so >60% bias drops under 10 pp while keeping strong P@10
+    w_tr = 1.0 + 1.5 * np.clip((fdf.loc[tr_mask, "atc_pct"].values - 50.0) / 25.0, 0.0, 1.5)
     m = lgb.LGBMRegressor(
         objective="regression_l1",
         n_estimators=150,
@@ -305,14 +317,16 @@ def train_next_month_forecaster(
         n_jobs=1,
         verbose=-1,
     )
-    m.fit(fdf.loc[tr_mask, f_cols], fdf.loc[tr_mask, "atc_pct"] - fdf.loc[tr_mask, "expanding_atc"])
+    m.fit(fdf.loc[tr_mask, f_cols], fdf.loc[tr_mask, "atc_pct"] - fdf.loc[tr_mask, "expanding_atc"], sample_weight=w_tr)
     preds = np.clip(fdf.loc[te_mask, "expanding_atc"].values + m.predict(fdf.loc[te_mask, f_cols]), 0.0, 100.0)
     y_true = fdf.loc[te_mask, "atc_pct"].values
     base_lag1 = fdf.loc[te_mask, "lag1_atc"].values
+    base_own = fdf.loc[te_mask, "expanding_atc"].values
     hi = y_true > 60.0
     lag1_flag = (fdf.loc[te_mask, "lag1_be_vs_peer"].values < -15.0)
 
-    # Fit final forecaster on all available pairs for live 2026-08-01 forecast
+    # Fit final forecaster on all available pairs with the same high-loss weighting
+    w_all = 1.0 + 1.5 * np.clip((fdf["atc_pct"].values - 50.0) / 25.0, 0.0, 1.5)
     final_m = lgb.LGBMRegressor(
         objective="regression_l1",
         n_estimators=150,
@@ -325,14 +339,19 @@ def train_next_month_forecaster(
         n_jobs=1,
         verbose=-1,
     )
-    final_m.fit(fdf[f_cols], fdf["atc_pct"] - fdf["expanding_atc"])
+    final_m.fit(fdf[f_cols], fdf["atc_pct"] - fdf["expanding_atc"], sample_weight=w_all)
 
     f_metrics = {
+        "forecast_month": forecast_month,
         "forecast_test_rows": int(te_mask.sum()),
         "forecast_mae_pct": float(mean_absolute_error(y_true, preds)),
         "forecast_baseline_lag1_mae_pct": float(mean_absolute_error(y_true, base_lag1)),
+        "forecast_baseline_own_avg_mae_pct": float(mean_absolute_error(y_true, base_own)),
         "forecast_precision_at_10pct": float(precision_at_k(y_true, preds, 0.10)),
+        "forecast_baseline_lag1_p10": float(precision_at_k(y_true, base_lag1, 0.10)),
+        "forecast_baseline_own_avg_p10": float(precision_at_k(y_true, base_own, 0.10)),
         "forecast_high_loss_bias_pp": float(np.mean(preds[hi] - y_true[hi])) if hi.any() else 0.0,
+        "forecast_baseline_own_avg_high_loss_bias_pp": float(np.mean(base_own[hi] - y_true[hi])) if hi.any() else 0.0,
         "anomaly_flagged_mean_atc_pct": float(np.mean(y_true[lag1_flag])) if lag1_flag.any() else 0.0,
         "anomaly_unflagged_mean_atc_pct": float(np.mean(y_true[~lag1_flag])) if (~lag1_flag).any() else 0.0,
     }
@@ -353,8 +372,13 @@ def main() -> None:
         test_raw[["month", "feeder_mask_id", "feeder_name", "input_energy_kwh"]],
     ], ignore_index=True)
 
-    # PIP-09: Ingest approved squad feedback labels
-    train_raw, n_fb = _ingest_feeder_feedback(train_raw, all_input_raw)
+    # MOD-27: Derive forecast month dynamically from latest data
+    max_data_month = pd.to_datetime(all_input_raw["month"]).max().replace(day=1)
+    forecast_month = (max_data_month + pd.DateOffset(months=1)).strftime("%Y-%m-%d")
+
+    # PIP-09 & PIP-12: Ingest approved feedback rows, strictly excluding validation feeders
+    val_feeder_ids = set(val_raw["feeder_mask_id"].astype(str))
+    train_raw, n_fb = _ingest_feeder_feedback(train_raw, all_input_raw, val_feeder_ids)
 
     peer_lookup = build_peer_be_lookup(train_raw)
     train_df, base_feat_cols, tfidf, svd = extract_feeder_features(train_raw, fit=True)
@@ -388,8 +412,11 @@ def main() -> None:
     X_val = pd.concat([val_df[base_feat_cols], va_te, va_ridge], axis=1)
     feat_cols = list(X_tr.columns)
 
-    print(f"Training causal Feeder Ensembles ({len(feat_cols)} features, feedback_rows={n_fb})...")
-    be_ens, val_pred_be = train_diverse_ensemble(X_tr, targets["be"], groups_tr, X_val)
+    # Mild high-loss weighting on unseen-feeder estimator too (MOD-06)
+    w_unseen = 1.0 + 0.5 * np.clip((targets["atc"] * 100.0 - 50.0) / 25.0, 0.0, 1.0)
+
+    print(f"Training causal Feeder Ensembles ({len(feat_cols)} features, feedback_rows={n_fb}, forecast_month={forecast_month})...")
+    be_ens, val_pred_be = train_diverse_ensemble(X_tr, targets["be"], groups_tr, X_val, sample_weight=w_unseen)
     val_pred_be = np.clip(val_pred_be, 0.0, 1.0)
 
     tariff_ens, val_pred_tariff = train_diverse_ensemble(X_tr, targets["tariff"], groups_tr, X_val)
@@ -398,13 +425,15 @@ def main() -> None:
     ce_ens, val_pred_ce = train_diverse_ensemble(X_tr, targets["ce"], groups_tr, X_val)
     val_pred_ce = np.clip(val_pred_ce, 0.05, 2.0)
 
-    atc_ens, val_pred_atc_direct = train_diverse_ensemble(X_tr, targets["atc"], groups_tr, X_val)
+    atc_ens, val_pred_atc_direct = train_diverse_ensemble(X_tr, targets["atc"], groups_tr, X_val, sample_weight=w_unseen)
     val_pred_atc_direct = np.clip(val_pred_atc_direct, 0.0, 1.0)
 
     print("Training Next-Month Residual AT&C Forecaster (month t -> t+1)...")
-    forecast_model, forecast_cols, forecast_metrics = train_next_month_forecaster(train_raw, val_raw, peer_lookup)
+    forecast_model, forecast_cols, forecast_metrics = train_next_month_forecaster(
+        train_raw, val_raw, peer_lookup, forecast_month
+    )
 
-    # Known actual history (train + val) for live next-month forecast (MOD-08, API-15)
+    # Known actual history (train + val) for live next-month forecast (MOD-08, API-15, PIP-11)
     known_actual_history = pd.concat([
         train_raw.assign(split="train"),
         val_raw.assign(split="val"),
@@ -437,6 +466,7 @@ def main() -> None:
     base_rec_inr = (val_df["input_energy_kwh"].values - base_be * val_df["input_energy_kwh"].values) * base_tariff
 
     metrics = {
+        "data_max_month": max_data_month.strftime("%Y-%m-%d"),
         "val_rows": int(len(val_df)),
         "val_feeders": int(val_df["feeder_mask_id"].nunique()),
         "feedback_rows_used": int(n_fb),
@@ -467,6 +497,8 @@ def main() -> None:
 
     joblib.dump(
         {
+            "forecast_month": forecast_month,
+            "data_max_month": max_data_month.strftime("%Y-%m-%d"),
             "be_ens": be_ens,
             "tariff_ens": tariff_ens,
             "ce_ens": ce_ens,

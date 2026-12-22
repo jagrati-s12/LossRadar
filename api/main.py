@@ -11,6 +11,7 @@ from datetime import date
 import os
 from pathlib import Path
 import sys
+from typing import Literal
 import numpy as np
 import pandas as pd
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -22,7 +23,6 @@ from src.predict import load_artifacts, predict_feeder_single, predict_enforceme
 
 
 def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
-    """Require X-API-Key on protected endpoints (API-20). Fails closed if LOSSRADAR_API_KEY is unset."""
     expected = os.environ.get("LOSSRADAR_API_KEY")
     if not expected:
         raise HTTPException(
@@ -42,7 +42,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="LossRadar API",
     description="Feeder AT&C Loss & Irregularity-Risk Intelligence — Odisha Energy Innovation Hackathon 2027 (Problem 03)",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
@@ -60,7 +60,9 @@ class FeederPredictRequest(BaseModel):
     feeder_mask_id: str = Field(..., min_length=2, max_length=32, example="**133201")
     feeder_name: str = Field(..., min_length=2, max_length=120, example="11 KV INDUSTRIAL FEEDER")
     input_energy_kwh: float = Field(..., gt=0, le=50_000_000, example=2550560.0)
+    billed_energy_kwh: float | None = Field(default=None, ge=0, le=50_000_000, example=None)
     last_month_loss_pct: float | None = Field(default=None, ge=0, le=100, example=None)
+    model_mode: Literal["auto", "forecast", "unseen_estimator"] = Field(default="auto")
 
 
 class FeederPredictResponse(BaseModel):
@@ -111,9 +113,15 @@ class EnforcementPredictResponse(BaseModel):
     model_metrics: dict
 
 
+def _df_to_json_records(df: pd.DataFrame, limit: int) -> list[dict]:
+    sub = df.head(limit).copy()
+    sub = sub.replace([np.inf, -np.inf], np.nan)
+    return sub.astype(object).where(pd.notna(sub), None).to_dict(orient="records")
+
+
 @app.get("/", tags=["health"])
 def root():
-    return {"status": "ok", "service": "LossRadar", "version": "2.0.0"}
+    return {"status": "ok", "service": "LossRadar", "version": "2.1.0"}
 
 
 @app.get("/health", tags=["health"])
@@ -123,13 +131,17 @@ def health():
 
 @app.post("/predict/feeder", response_model=FeederPredictResponse, tags=["inference"], dependencies=[Depends(verify_api_key)])
 def predict_feeder(req: FeederPredictRequest):
+    if req.feeder_mask_id.strip() == "" or req.feeder_name.strip() == "":
+        raise HTTPException(status_code=422, detail="feeder_mask_id and feeder_name cannot be blank.")
     try:
         return predict_feeder_single(
             month=req.month.isoformat(),
-            feeder_mask_id=req.feeder_mask_id,
-            feeder_name=req.feeder_name,
+            feeder_mask_id=req.feeder_mask_id.strip(),
+            feeder_name=req.feeder_name.strip(),
             input_energy_kwh=req.input_energy_kwh,
+            billed_energy_kwh=req.billed_energy_kwh,
             last_month_loss_pct=req.last_month_loss_pct,
+            model_mode=req.model_mode,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -153,19 +165,12 @@ def predict_enforcement(req: EnforcementPredictRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-def _df_to_json_records(df: pd.DataFrame, limit: int) -> list[dict]:
-    """Convert DataFrame slice to JSON-safe records (NaN/inf -> None)."""
-    sub = df.head(limit).copy()
-    sub = sub.replace([np.inf, -np.inf], np.nan)
-    return sub.astype(object).where(pd.notna(sub), None).to_dict(orient="records")
-
-
 @app.get("/forecast", tags=["forecast"], dependencies=[Depends(verify_api_key)])
 def get_forecast(
     limit: int = Query(50, ge=1, le=1500),
     anomalies_only: bool = Query(False),
 ):
-    """Return the coming-month (2026-08-01) feeder forecast ranked by revenue at risk."""
+    """Return the latest coming-month feeder forecast ranked by revenue at risk."""
     df = pd.read_csv("outputs/next_month_forecast.csv")
     if anomalies_only:
         df = df[df["anomaly_flag"] == 1]
@@ -174,17 +179,28 @@ def get_forecast(
 
 @app.get("/risk-board", tags=["risk-board"], dependencies=[Depends(verify_api_key)])
 def get_risk_board(
-    source: str = Query("forecast", pattern="^(forecast|val|test)$"),
+    source: str | None = Query(None, pattern="^(forecast|val|test)$"),
+    split: str | None = Query(None, pattern="^(val|test)$"),
     month: str | None = Query(None),
     limit: int = Query(25, ge=1, le=500),
     anomalies_only: bool = Query(False),
 ):
-    if source == "forecast":
+    # API-27: Honor legacy `split` query parameter & reject mismatched `month` on forecast
+    eff_source = source if source is not None else (split if split is not None else "forecast")
+    if eff_source == "forecast":
         df = pd.read_csv("outputs/next_month_forecast.csv")
+        fc_month = str(df["forecast_month"].iloc[0]) if len(df) else ""
+        if month and month != fc_month:
+            raise HTTPException(
+                status_code=422,
+                detail=f"month '{month}' does not match forecast_month '{fc_month}'. Use source=val or source=test for historical months.",
+            )
     else:
-        df = pd.read_csv(f"outputs/feeder_risk_board_{source}.csv")
+        df = pd.read_csv(f"outputs/feeder_risk_board_{eff_source}.csv")
         if month:
             df = df[df["month"].astype(str) == month]
+            if len(df) == 0:
+                raise HTTPException(status_code=404, detail=f"No rows for month '{month}' in source '{eff_source}'.")
     if anomalies_only:
         df = df[df["anomaly_flag"] == 1]
     return _df_to_json_records(df, limit)

@@ -3,7 +3,7 @@
 **Odisha Energy Innovation Hackathon 2027 · Problem Statement 03 (TPCODL)**  
 Team **Powerranger**
 
-LossRadar estimates AT&C loss for every 11 kV feeder, forecasts next-month (`2026-08-01`) loss for all 1,300 feeders using past loss where available, flags peer-adjusted billing-efficiency drops, explains risk drivers in plain English via SHAP, and ranks coming-month TPCODL sections (`2026-11-01`) by likely irregularity type and expected assessment value (INR).
+LossRadar estimates AT&C loss for every 11 kV feeder, generates dynamic next-month forecasts for all 1,300 feeders using past loss where available, flags peer-adjusted billing-efficiency drops, explains risk drivers in plain English via SHAP, and ranks next-month TPCODL sections by likely irregularity type and expected assessment value (INR).
 
 ---
 
@@ -23,26 +23,26 @@ flowchart TD
     end
 
     subgraph Models["Training & Calibration"]
-        F_TRAIN["src/train_feeder.py\n• Unseen-Feeder Ensemble (LGBM-L2/L1 + HistGB + ExtraTrees)\n• Next-Month Residual LGBM Forecaster (past loss)\n• Peer-Adjusted Billing-Efficiency Drop Anomaly Rule"]
-        E_TRAIN["src/train_enforcement.py\n• Balanced LGBM + HistGB Classifier (5 classes)\n• Hierarchical Median+Mean Bill Model (50/50)\n• Excludes unfinished Sept/Oct 2026 zero bills"]
+        F_TRAIN["src/train_feeder.py\n• Unseen-Feeder Ensemble (LGBM-L2/L1 + HistGB + ExtraTrees)\n• High-loss-weighted Residual LGBM Forecaster (past loss)\n• Peer-Adjusted Billing-Efficiency Drop Anomaly Rule"]
+        E_TRAIN["src/train_enforcement.py\n• Balanced LGBM + HistGB Classifier (5 classes)\n• Hierarchical Median+Mean Bill Model (30/70)\n• Forward Jun-Aug classifier & bill benchmarks"]
         SAVED["models/\n• feeder_models.joblib\n• enforcement_models.joblib"]
     end
 
-    subgraph Inference["Forecasts & Plain-English SHAP (src/predict.py)"]
-        PRED["Averaged Loss-SHAP (raises loss first)\nExact MoM % · Skips missing baselines"]
-        OUT["outputs/\n• next_month_forecast.csv (2026-08-01, all 1,300 feeders)\n• area_month_forecast.csv\n• section_forecast.csv (2026-11-01)\n• feeder_risk_board_val/test.csv\n• enforcement_priority_val/test.csv"]
+    subgraph Inference["Shared Forecast & API Scoring (src/predict.py)"]
+        PRED["compute_forecast_row() (shared with API)\nDirection-honest plain-English SHAP\nExact MoM % · Stale reading flags"]
+        OUT["outputs/\n• next_month_forecast.csv (dynamic next month, 1,300 feeders)\n• feeder_history_train.csv (drilldown for all 933 train feeders)\n• area_month_forecast.csv\n• section_forecast.csv (dynamic next month, 246 sections)\n• feeder_risk_board_val/test.csv\n• enforcement_priority_val/test.csv"]
     end
 
     subgraph Serving["Serving & Officer UI"]
-        API["FastAPI Backend (api/main.py)\nX-API-Key required (LOSSRADAR_API_KEY)\n/forecast · /risk-board · /enforcement-list\n/predict/feeder · /predict/enforcement · /options"]
-        UI["Streamlit Risk Board (app.py)\nForecast Visit List · Area×Month Map\nSection Risk · 2-Step Approval & Logger"]
+        API["FastAPI Backend (api/main.py)\nX-API-Key required (LOSSRADAR_API_KEY)\n/forecast · /risk-board · /enforcement-list\n/predict/feeder (billed_energy_kwh + supply jumps)\n/predict/enforcement · /options"]
+        UI["Streamlit Risk Board (app.py)\nDynamic Forecast List · Stale Filter\nFull 1,300-Feeder Drilldown · Area×Month Map\nSection Risk · 2-Step Approval & Logger"]
         TEST["End-to-End Tests (test_pipeline.py)"]
     end
 
     F_DATA --> F_FEAT --> F_TRAIN --> SAVED
     E_DATA --> E_FEAT --> E_TRAIN --> SAVED
-    FB_DATA -. "labeled feedback rows" .-> F_TRAIN
-    FB_DATA -. "labeled feedback rows" .-> E_TRAIN
+    FB_DATA -. "labeled feedback (val excluded)" .-> F_TRAIN
+    FB_DATA -. "labeled feedback" .-> E_TRAIN
     SAVED --> PRED --> OUT
     SAVED --> API
     OUT --> API
@@ -56,7 +56,7 @@ flowchart TD
 
 ### 1. Data & Model Setup
 1. Place the Statement 3 Parquet files under `data/statement_3/` (`train/`, `val/`, `test/`). *(Masked utility data is excluded from git via `.gitignore`.)*
-2. Install pinned dependencies:
+2. Install pinned dependencies (includes `httpx2` for `test_pipeline.py`):
    ```powershell
    pip install -r requirements.txt
    ```
@@ -65,7 +65,7 @@ flowchart TD
    python -m src.train_feeder
    python -m src.train_enforcement
    ```
-4. Generate forecasts and historical risk boards:
+4. Generate dynamic forecasts, train drilldown history, and historical risk boards:
    ```powershell
    python -m src.predict
    ```
@@ -86,7 +86,8 @@ flowchart TD
 
 ---
 
-## Honest Scope & DISCOM Data Requests
-- **No non-theft labels in Statement 3 (`DAT-07`)**: Only 3 of 10,309 validation inspections are `NOIRR`, so the enforcement model predicts *likely irregularity type and expected assessment value by section* rather than individual theft vs. non-theft. Clean non-theft inspection records have been requested from the organisers.
-- **No feeder-to-section master table (`UI-23`)**: Map areas display masked feeder ID prefixes (`Masked Group XX`). Supplying `data/statement_3/reference/feeder_section_map.csv` enables named circle/section mapping automatically.
+## Honest Scope & Additional Data Needed
+- **No non-theft labels in Statement 3 (`DAT-07`)**: Only 3 of 10,309 validation inspections are `NOIRR`, so the enforcement model predicts *likely irregularity type and expected assessment value by section* rather than individual theft vs. non-theft. Clean non-theft inspection records from the organisers are needed to distinguish theft from no theft.
+- **No feeder-to-section master table (`UI-23`)**: Map areas display masked feeder ID prefixes (`Masked Group XX`). Adding `data/statement_3/reference/feeder_section_map.csv` from DISCOM enables named circle/section mapping automatically.
+- **Different forecast months (`MOD-27`)**: Both forecast months are computed dynamically from each table's latest observed date (`feeder_energy_monthly` ends Jul 2026 → `2026-08-01`; `enforcement_inspections` ends Oct 2026 → `2026-11-01`).
 - **Pilot recovery formula (`MOD-25`)**: `estimated_pilot_recovery_inr = 0.002 × input_energy_kwh × tariff` (matching the Stage 1 pitch: 0.2% of energy supplied).
